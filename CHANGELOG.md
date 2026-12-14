@@ -1,5 +1,13 @@
 # Changelog
 
+# [2.28.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.27.0...v2.28.0) (2026-12-14)
+
+
+### Features
+
+* 사이드패널 Mermaid 다이어그램 렌더링(마크다운·도구 카드·히스토리·확대 모달) 지원 ([97bfe9f](https://github.com/fantaXII/opencode_chrome_ext/commit/97bfe9fcf1432160da175cd59ff148ffeeaf0465))
+* 사이드패널에 컨텍스트·5시간/주간 한도·리셋 시간 HUD 추가 ([cebc3f2](https://github.com/fantaXII/opencode_chrome_ext/commit/cebc3f2af2dd91006a520a63548cd9c7fbb7ebe3))
+
 # [2.27.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.26.0...v2.27.0) (2026-11-20)
 
 
