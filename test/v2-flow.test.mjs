@@ -411,3 +411,73 @@ test('하위 에이전트: subagent 도구가 먼저 끝나도 하위 세션이 
   assert.ok(progress.some((p) => p.running === true && p.activity?.type === 'tool' && p.activity.tool === 'bash'), '도구가 끝난 뒤에도 진행 중');
   assert.deepEqual([progress.at(-1).running, progress.at(-1).steps], [false, 1], '하위 세션 완료로 끝난다');
 });
+
+test('HUD: get-hud-status가 context/usage·usage/limits(5h/주간/월간/예산)를 반환하고 실시간 usage 파트를 전달한다', async (t) => {
+  const { srv, bg, sid, complete, parts, done } = await setup();
+  t.after(done);
+
+  srv.state.usageLimits = {
+    workspace: { id: 'ws_1', name: 'My Team', usageURL: 'https://opencode.ai/console/ws_1/activity/overview' },
+    go: {
+      rolling: { percent: 34, limited: false, resetsAt: 1797260000000 },
+      weekly: { percent: 18, limited: false, resetsAt: 1797500000000 },
+      monthly: { percent: 9, limited: false, resetsAt: 1798700000000 }
+    },
+    budgets: [
+      { id: 'b1', limit: 50, spent: 12.5, scope: 'combined', per: 'set', coverage: 'all', models: [], vendors: [], picked: true, shared: false, resetsAt: 1798700000000 }
+    ]
+  };
+  srv.state.contextUsage[sid] = {
+    sessionID: sid,
+    throughSeq: 15,
+    compacted: false,
+    compactionCount: 0,
+    estimatedTotal: 7898,
+    window: {
+      measured: 7146,
+      limit: 1000000,
+      compactionTrigger: 850000,
+      reserve: 150000,
+      lastOutput: 2,
+      lastReasoning: 1,
+      model: { id: 'glm-5.3-flash', providerID: 'zai-coding-plan' }
+    },
+    cache: {
+      last: { input: 106, cacheRead: 7040, cacheWrite: 0 },
+      session: { input: 7205, cacheRead: 7040, cacheWrite: 0 },
+      misses: 0
+    },
+    steps: [
+      { seq: 5, input: 7099, output: 11, reasoning: 30, cacheRead: 0, cacheWrite: 0 },
+      { seq: 15, input: 106, output: 2, reasoning: 1, cacheRead: 7040, cacheWrite: 0 }
+    ]
+  };
+
+  srv.state.onPrompt = (sessionId) => srv.replay(TOOL_TURN, sessionId);
+  await bg.send({ action: 'send-message', sessionId: sid, message: 'read README.txt' });
+  await waitFor(() => complete(), 5000, 'message-complete');
+
+  const usageParts = parts('usage');
+  assert.ok(usageParts.length >= 2, 'step.ended + usage.updated → kind:usage 파트 전달');
+  assert.ok(usageParts.some((u) => u.stepTokens?.input === 5144));
+  assert.ok(usageParts.some((u) => u.sessionTokens?.cache?.read === 25176));
+
+  const hud = await bg.send({ action: 'get-hud-status', sessionId: sid });
+  assert.equal(hud.success, true);
+  assert.equal(hud.apiVersion, 'v2');
+  assert.equal(hud.limitsSupported, true);
+  assert.equal(hud.context.measured, 7146);
+  assert.equal(hud.context.limit, 1000000);
+  assert.equal(hud.context.compactionTrigger, 850000);
+  assert.equal(hud.context.sessionTokens.input, 7205);
+  assert.equal(hud.limits.go.rolling.percent, 34);
+  assert.equal(hud.limits.go.weekly.percent, 18);
+  assert.equal(hud.limits.budgets[0].limit, 50);
+
+  // usage/limits가 503이거나 null이어도 context는 정상 반환한다
+  srv.state.usageLimitsStatus = 503;
+  const hudDegraded = await bg.send({ action: 'get-hud-status', sessionId: sid, forceLimits: true });
+  assert.equal(hudDegraded.success, true);
+  assert.equal(hudDegraded.limits, null);
+  assert.equal(hudDegraded.context.measured, 7146);
+});

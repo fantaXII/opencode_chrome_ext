@@ -100,6 +100,444 @@ I18N.ready.then(function() {
   let selectedDropdownIndex = -1;
   let availableAgents = [];
   let currentAgentIndex = -1;
+  const hudBar = document.getElementById('hud-bar');
+  const hudPopover = document.getElementById('hud-popover');
+  let hudState = { apiVersion: null, context: null, limits: null, limitsSupported: false, fetchedAt: 0, loading: false };
+  let hudPopoverOpen = false;
+  let hudRequestToken = 0;
+
+  function resetHudContext() {
+    hudState.context = null;
+    renderHud();
+  }
+
+  function closeHudPopover() {
+    if (!hudPopoverOpen) return;
+    hudPopoverOpen = false;
+    hudPopover?.classList.add('hidden');
+    hudBar?.setAttribute('aria-expanded', 'false');
+  }
+
+  function appendHudMeterBar(parent, percent, level, wide = false) {
+    const bar = document.createElement('span');
+    bar.className = 'hud-meter-bar' + (wide ? ' wide' : '');
+    const fill = document.createElement('span');
+    fill.className = 'hud-meter-fill';
+    fill.dataset.level = level || 'normal';
+    const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+    fill.style.width = `${clamped}%`;
+    bar.appendChild(fill);
+    parent.appendChild(bar);
+  }
+
+  function createHudChip(label, value, { level = 'normal', meterPercent = null, resetText = '', title = '' } = {}) {
+    const chip = document.createElement('span');
+    chip.className = 'hud-chip';
+    chip.dataset.level = level;
+    if (title) chip.title = title;
+
+    if (label) {
+      const lbl = document.createElement('span');
+      lbl.className = 'hud-chip-label';
+      lbl.textContent = label;
+      chip.appendChild(lbl);
+    }
+    if (meterPercent !== null && meterPercent !== undefined) {
+      appendHudMeterBar(chip, meterPercent, level, false);
+    }
+    const val = document.createElement('span');
+    val.className = 'hud-chip-value';
+    val.textContent = value;
+    chip.appendChild(val);
+
+    if (resetText) {
+      const rst = document.createElement('span');
+      rst.className = 'hud-chip-reset';
+      rst.textContent = `(${resetText})`;
+      chip.appendChild(rst);
+    }
+    return chip;
+  }
+
+  function renderHudPopover(ctxMetrics, nowMs, lang) {
+    if (!hudPopover) return;
+    hudPopover.textContent = '';
+
+    const head = document.createElement('div');
+    head.className = 'hud-popover-head';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'hud-popover-title';
+    titleEl.textContent = t('사용량 · 컨텍스트');
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.id = 'hud-refresh-btn';
+    refreshBtn.className = 'hud-refresh-btn';
+    refreshBtn.disabled = !!hudState.loading;
+    refreshBtn.textContent = hudState.loading ? t('새로고침 중…') : `↻ ${t('새로고침')}`;
+    refreshBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      refreshHud({ forceLimits: true });
+    });
+    head.appendChild(titleEl);
+    head.appendChild(refreshBtn);
+    hudPopover.appendChild(head);
+
+    // 컨텍스트 섹션
+    const ctxSec = document.createElement('div');
+    ctxSec.className = 'hud-section';
+    const ctxTitle = document.createElement('div');
+    ctxTitle.className = 'hud-section-title';
+    ctxTitle.textContent = t('컨텍스트');
+    ctxSec.appendChild(ctxTitle);
+
+    const ctxRow = document.createElement('div');
+    ctxRow.className = 'hud-row';
+    const ctxTop = document.createElement('div');
+    ctxTop.className = 'hud-row-top';
+    const ctxLbl = document.createElement('span');
+    ctxLbl.className = 'hud-row-label';
+    ctxLbl.textContent = (selectedModel && lookupModel(selectedModel.providerId, selectedModel.modelName)?.modelName) || t('컨텍스트');
+    const ctxVal = document.createElement('span');
+    ctxVal.className = 'hud-row-val';
+    ctxVal.dataset.level = ctxMetrics.level;
+    const pctStr = ctxMetrics.percent !== null
+      ? ` (${ctxMetrics.percent < 1 && ctxMetrics.percent > 0 ? ctxMetrics.percent.toFixed(1) : Math.round(ctxMetrics.percent)}%)`
+      : '';
+    ctxVal.textContent = `${formatCompactTokens(ctxMetrics.used)} / ${ctxMetrics.limit > 0 ? formatCompactTokens(ctxMetrics.limit) : '-'}${pctStr}`;
+    ctxTop.appendChild(ctxLbl);
+    ctxTop.appendChild(ctxVal);
+    ctxRow.appendChild(ctxTop);
+    appendHudMeterBar(ctxRow, ctxMetrics.percent ?? 0, ctxMetrics.level, true);
+
+    const ctxSub = document.createElement('div');
+    ctxSub.className = 'hud-row-sub';
+    if (ctxMetrics.compactionTrigger) {
+      const s = document.createElement('span');
+      s.textContent = `${t('자동 압축 기준')}: ${formatCompactTokens(ctxMetrics.compactionTrigger)}`;
+      ctxSub.appendChild(s);
+    }
+    if (ctxMetrics.compactionCount > 0) {
+      const s = document.createElement('span');
+      s.textContent = `${t('압축 횟수')}: ${ctxMetrics.compactionCount}`;
+      ctxSub.appendChild(s);
+    }
+    if (ctxMetrics.cacheHitPercent !== null) {
+      const s = document.createElement('span');
+      s.textContent = `${t('캐시 적중')}: ${ctxMetrics.cacheHitPercent}%`;
+      ctxSub.appendChild(s);
+    }
+    if (ctxMetrics.sessionTokens) {
+      const st = ctxMetrics.sessionTokens;
+      const parts = [
+        `${t('입력')} ${formatCompactTokens(st.input)}`,
+        `${t('출력')} ${formatCompactTokens(st.output)}`
+      ];
+      if ((st.reasoning || 0) > 0) parts.push(`${t('추론')} ${formatCompactTokens(st.reasoning)}`);
+      if ((st.cache?.read || 0) > 0) parts.push(`${t('캐시')} ${formatCompactTokens(st.cache.read)}`);
+      const s = document.createElement('span');
+      s.textContent = `${t('세션 토큰')}: ${parts.join(' · ')}`;
+      ctxSub.appendChild(s);
+    }
+    if (ctxMetrics.sessionCost > 0) {
+      const s = document.createElement('span');
+      s.textContent = `${t('세션 비용')}: ${formatUsd(ctxMetrics.sessionCost)}`;
+      ctxSub.appendChild(s);
+    }
+    if (ctxSub.childNodes.length > 0) ctxRow.appendChild(ctxSub);
+    ctxSec.appendChild(ctxRow);
+    hudPopover.appendChild(ctxSec);
+
+    // 사용 한도 섹션
+    const limSec = document.createElement('div');
+    limSec.className = 'hud-section';
+    const limTitle = document.createElement('div');
+    limTitle.className = 'hud-section-title';
+    const wsName = hudState.limits?.workspace?.name;
+    limTitle.textContent = wsName ? `${t('사용 한도')} · ${wsName}` : t('사용 한도');
+    limSec.appendChild(limTitle);
+
+    const go = hudState.limits?.go;
+    const budgets = hudState.limits?.budgets;
+    if (go) {
+      const rows = [
+        ['rolling', t('5시간 한도')],
+        ['weekly', t('주간 한도')],
+        ['monthly', t('월간 한도')]
+      ];
+      for (const [key, label] of rows) {
+        const meter = go[key];
+        if (!meter) continue;
+        const lvl = meterLevel(meter);
+        const row = document.createElement('div');
+        row.className = 'hud-row';
+        const top = document.createElement('div');
+        top.className = 'hud-row-top';
+        const lEl = document.createElement('span');
+        lEl.className = 'hud-row-label';
+        lEl.textContent = label;
+        const vEl = document.createElement('span');
+        vEl.className = 'hud-row-val';
+        vEl.dataset.level = lvl;
+        vEl.textContent = `${Math.round(meter.percent)}%${meter.limited ? ` (${t('한도 도달')})` : ''}`;
+        top.appendChild(lEl);
+        top.appendChild(vEl);
+        row.appendChild(top);
+        appendHudMeterBar(row, meter.percent, lvl, true);
+        const cd = formatResetCountdown(meter.resetsAt, nowMs, { lang });
+        const abs = formatResetAbsolute(meter.resetsAt, { lang });
+        if (cd || abs) {
+          const sub = document.createElement('div');
+          sub.className = 'hud-row-sub';
+          const s = document.createElement('span');
+          s.textContent = `${t('리셋')}: ${cd}${abs ? ` (${abs})` : ''}`;
+          sub.appendChild(s);
+          row.appendChild(sub);
+        }
+        limSec.appendChild(row);
+      }
+    }
+    if (Array.isArray(budgets) && budgets.length > 0) {
+      for (const b of budgets) {
+        const limit = Number(b.limit) || 0;
+        const spent = Number(b.spent) || 0;
+        const pct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
+        const lvl = limit > 0 && spent >= limit ? 'danger' : (pct >= 80 ? 'warn' : 'normal');
+        const row = document.createElement('div');
+        row.className = 'hud-row';
+        const top = document.createElement('div');
+        top.className = 'hud-row-top';
+        const lEl = document.createElement('span');
+        lEl.className = 'hud-row-label';
+        lEl.textContent = b.coverage === 'models' && Array.isArray(b.models) && b.models.length
+          ? `${t('예산')} (${b.models.map((m) => m.name || m.modelID).slice(0, 2).join(', ')})`
+          : t('예산');
+        const vEl = document.createElement('span');
+        vEl.className = 'hud-row-val';
+        vEl.dataset.level = lvl;
+        vEl.textContent = `${formatUsd(spent)} / ${formatUsd(limit)} (${Math.round(pct)}%)`;
+        top.appendChild(lEl);
+        top.appendChild(vEl);
+        row.appendChild(top);
+        appendHudMeterBar(row, pct, lvl, true);
+        const cd = formatResetCountdown(b.resetsAt, nowMs, { lang });
+        const abs = formatResetAbsolute(b.resetsAt, { lang });
+        if (cd || abs) {
+          const sub = document.createElement('div');
+          sub.className = 'hud-row-sub';
+          const s = document.createElement('span');
+          s.textContent = `${t('리셋')}: ${cd}${abs ? ` (${abs})` : ''}`;
+          sub.appendChild(s);
+          row.appendChild(sub);
+        }
+        limSec.appendChild(row);
+      }
+    }
+    if (!go && (!Array.isArray(budgets) || budgets.length === 0)) {
+      const note = document.createElement('div');
+      note.className = 'hud-note';
+      note.textContent = hudState.apiVersion === 'v2'
+        ? t('OpenCode Console / Go에 로그인하면 5시간·주간·월간 한도와 리셋 시간이 표시됩니다.')
+        : t('5시간·주간 한도 조회는 opencode 2.x에서 지원됩니다.');
+      limSec.appendChild(note);
+    }
+    hudPopover.appendChild(limSec);
+  }
+
+  function renderHud() {
+    if (!hudBar) return;
+    if (connectionStatus !== 'connected') {
+      hudBar.classList.add('hidden');
+      closeHudPopover();
+      return;
+    }
+
+    const modelInfo = selectedModel && lookupModel(selectedModel.providerId, selectedModel.modelName);
+    const ctxMetrics = computeContextMetrics(hudState.context, modelInfo?.contextLimit || 0);
+    const go = hudState.limits?.go || null;
+    const budgets = Array.isArray(hudState.limits?.budgets) ? hudState.limits.budgets : [];
+    const hasLimits = !!(go || budgets.length > 0);
+
+    if (ctxMetrics.limit <= 0 && ctxMetrics.used <= 0 && !hasLimits && !hudState.limitsSupported) {
+      hudBar.classList.add('hidden');
+      closeHudPopover();
+      return;
+    }
+
+    const lang = I18N.getLang();
+    const nowMs = Date.now();
+    hudBar.textContent = '';
+
+    if (ctxMetrics.limit > 0) {
+      const pctText = ctxMetrics.percent < 1 && ctxMetrics.percent > 0
+        ? `${ctxMetrics.percent.toFixed(1)}%`
+        : `${Math.round(ctxMetrics.percent)}%`;
+      hudBar.appendChild(createHudChip('CTX', pctText, {
+        level: ctxMetrics.level,
+        meterPercent: ctxMetrics.percent,
+        title: `${t('컨텍스트')}: ${formatCompactTokens(ctxMetrics.used)} / ${formatCompactTokens(ctxMetrics.limit)} (${pctText})`
+      }));
+    } else if (ctxMetrics.used > 0) {
+      hudBar.appendChild(createHudChip('CTX', formatCompactTokens(ctxMetrics.used)));
+    }
+
+    if (go?.rolling) {
+      const rCd = formatResetCountdown(go.rolling.resetsAt, nowMs, { lang, compact: true });
+      const rAbs = formatResetAbsolute(go.rolling.resetsAt, { lang });
+      hudBar.appendChild(createHudChip('5h', `${Math.round(go.rolling.percent)}%`, {
+        level: meterLevel(go.rolling),
+        meterPercent: go.rolling.percent,
+        resetText: rCd,
+        title: `${t('5시간 한도')}: ${Math.round(go.rolling.percent)}%${rAbs ? ` · ${t('리셋')}: ${rAbs}` : ''}`
+      }));
+    }
+
+    if (go?.weekly) {
+      const wCd = formatResetCountdown(go.weekly.resetsAt, nowMs, { lang, compact: true });
+      const wAbs = formatResetAbsolute(go.weekly.resetsAt, { lang });
+      hudBar.appendChild(createHudChip(t('주간'), `${Math.round(go.weekly.percent)}%`, {
+        level: meterLevel(go.weekly),
+        meterPercent: go.weekly.percent,
+        resetText: wCd,
+        title: `${t('주간 한도')}: ${Math.round(go.weekly.percent)}%${wAbs ? ` · ${t('리셋')}: ${wAbs}` : ''}`
+      }));
+    }
+
+    if (!go && budgets.length > 0) {
+      const picked = selectBudgetForModel(budgets, selectedModel);
+      if (picked) {
+        const bCd = formatResetCountdown(picked.resetsAt, nowMs, { lang, compact: true });
+        const bLvl = picked.limited ? 'danger' : (picked.percent >= 80 ? 'warn' : 'normal');
+        hudBar.appendChild(createHudChip(t('예산'), `${formatUsd(picked.spent)}/${formatUsd(picked.limit)}`, {
+          level: bLvl,
+          meterPercent: picked.percent,
+          resetText: bCd
+        }));
+      }
+    }
+
+    if (!hasLimits) {
+      if (ctxMetrics.limit > 0 && ctxMetrics.used > 0) {
+        const tok = document.createElement('span');
+        tok.className = 'hud-chip-muted';
+        tok.textContent = `${formatCompactTokens(ctxMetrics.used)}/${formatCompactTokens(ctxMetrics.limit)}`;
+        hudBar.appendChild(tok);
+      }
+      if (ctxMetrics.cacheHitPercent !== null) {
+        const c = document.createElement('span');
+        c.className = 'hud-chip-muted';
+        c.textContent = `${t('캐시')} ${ctxMetrics.cacheHitPercent}%`;
+        hudBar.appendChild(c);
+      }
+      if (ctxMetrics.sessionCost > 0) {
+        const costEl = document.createElement('span');
+        costEl.className = 'hud-chip-muted';
+        costEl.textContent = formatUsd(ctxMetrics.sessionCost);
+        hudBar.appendChild(costEl);
+      }
+    }
+
+    const chevron = document.createElement('span');
+    chevron.className = 'hud-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    hudBar.appendChild(chevron);
+
+    hudBar.classList.remove('hidden');
+    if (hudPopoverOpen) renderHudPopover(ctxMetrics, nowMs, lang);
+  }
+
+  function applyLiveUsagePart(part) {
+    if (!part) return;
+    if (!hudState.context) {
+      hudState.context = { measured: 0, estimatedTotal: 0, limit: 0, compactionTrigger: 0, cache: null, sessionTokens: null, sessionCost: 0 };
+    }
+    const ctx = hudState.context;
+    if (part.stepTokens && typeof part.stepTokens === 'object') {
+      const t = part.stepTokens;
+      const inp = Number(t.input) || 0;
+      const cr = Number(t.cache?.read) || 0;
+      const cw = Number(t.cache?.write) || 0;
+      const measured = inp + cr + cw;
+      if (measured > 0) ctx.measured = measured;
+      ctx.cache = { ...(ctx.cache || {}), last: { input: inp, cacheRead: cr, cacheWrite: cw } };
+      if (!part.sessionTokens && hudState.apiVersion === 'v1') {
+        const prev = ctx.sessionTokens || { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+        ctx.sessionTokens = {
+          input: prev.input + inp,
+          output: prev.output + (Number(t.output) || 0),
+          reasoning: prev.reasoning + (Number(t.reasoning) || 0),
+          cache: { read: (prev.cache?.read || 0) + cr, write: (prev.cache?.write || 0) + cw }
+        };
+      }
+    }
+    if (part.sessionTokens && typeof part.sessionTokens === 'object') {
+      ctx.sessionTokens = part.sessionTokens;
+    }
+    if (typeof part.sessionCost === 'number') {
+      ctx.sessionCost = part.sessionCost;
+    } else if (typeof part.stepCost === 'number' && hudState.apiVersion === 'v1') {
+      ctx.sessionCost = (Number(ctx.sessionCost) || 0) + part.stepCost;
+    }
+    renderHud();
+  }
+
+  async function refreshHud({ forceLimits = false } = {}) {
+    if (connectionStatus !== 'connected') {
+      renderHud();
+      return;
+    }
+    const token = ++hudRequestToken;
+    const reqSessionId = currentSessionId;
+    hudState.loading = true;
+    if (hudPopoverOpen) renderHud();
+    try {
+      const res = await sendMessageToBackground('get-hud-status', { sessionId: reqSessionId, forceLimits });
+      if (token !== hudRequestToken || reqSessionId !== currentSessionId) return;
+      if (res?.success) {
+        hudState.apiVersion = res.apiVersion || hudState.apiVersion;
+        if (res.context !== undefined) hudState.context = res.context;
+        if (res.limits !== undefined) hudState.limits = res.limits;
+        hudState.limitsSupported = !!res.limitsSupported;
+        hudState.fetchedAt = res.fetchedAt || Date.now();
+      }
+    } catch { /* ignore */ } finally {
+      if (token === hudRequestToken) {
+        hudState.loading = false;
+        renderHud();
+      }
+    }
+  }
+
+  hudBar?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (hudPopoverOpen) {
+      closeHudPopover();
+    } else {
+      hudPopoverOpen = true;
+      hudPopover?.classList.remove('hidden');
+      hudBar.setAttribute('aria-expanded', 'true');
+      renderHud();
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (hudPopoverOpen && !hudBar?.contains(e.target) && !hudPopover?.contains(e.target)) {
+      closeHudPopover();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && hudPopoverOpen) {
+      closeHudPopover();
+      hudBar?.focus();
+    }
+  });
+
+  setInterval(() => {
+    if (connectionStatus === 'connected' && (hudState.limits?.go || hudState.limits?.budgets?.length)) {
+      renderHud();
+    }
+  }, 30_000);
+
   let attachedFiles = [];
   const attachmentsBar = document.getElementById('attachments-bar');
   const TAB_SWITCH_SETTLE_MS = 150; // 탭 전환 직후 패널의 표시 상태(document.hidden)가 바뀔 때까지 기다리는 시간
@@ -128,6 +566,7 @@ I18N.ready.then(function() {
         await loadAgents();
         await loadMcpStatus();
         if (!currentWorkingDir) await loadWorkingDirectory();
+        refreshHud();
       } else if (serverState.reason === 'native-host-missing') {
         showNativeHostGuide();
       } else if (serverState.reason === 'host-outdated') {
@@ -320,6 +759,8 @@ I18N.ready.then(function() {
   function applyWorkingDirSessionReset(result) {
     if (!result?.newSessionId) return;
     currentSessionId = result.newSessionId;
+    resetHudContext();
+    refreshHud();
     messagesContainer.innerHTML = '';
     resetScrollFollow();
     setPageBarMode('expanded'); // 빈 대화 = 첫 화면
@@ -506,6 +947,8 @@ I18N.ready.then(function() {
       setPageBarMode('expanded');
       const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: currentTabId });
       currentSessionId = result.success ? result.sessionId : null;
+      resetHudContext();
+      refreshHud();
       await refreshWorkingDirectory();
       addBotMessage(t('새 세션을 시작했습니다.'));
     } catch (e) {
@@ -614,6 +1057,7 @@ I18N.ready.then(function() {
     lastPromptPage = null;
     pageReadOffer = null;
     currentSessionId = null;
+    resetHudContext();
     setLoadingState(false);
     pendingQueue = []; // 이전 탭 대화의 대기 메시지(말풍선은 아래에서 지워진다)
     sendBtn.disabled = true; // 세션 준비 완료 전까지 전송 차단
@@ -650,7 +1094,10 @@ I18N.ready.then(function() {
     }
     // 그 사이 다른 탭으로 바뀌었거나 reinit이 다시 왔으면 나중 것이 복원을 끝낸다
     endStreamRestore(myRestore);
-    if (tab.id === currentTabId) await refreshWorkingDirectory(); // 이 탭 세션의 작업 폴더
+    if (tab.id === currentTabId) {
+      await refreshWorkingDirectory(); // 이 탭 세션의 작업 폴더
+      refreshHud();
+    }
 
     // 세션 준비 완료 후 입력 내용이 있으면 전송 버튼 활성화
     updateSendButtonState();
@@ -1501,6 +1948,7 @@ I18N.ready.then(function() {
       providerName: provider.name || provider.id,
       modelId,
       modelName: m.name || m.id,
+      contextLimit: Number(m.limit?.context) || 0,
     };
   }
 
@@ -1527,6 +1975,8 @@ I18N.ready.then(function() {
     selectedModel = { providerId, modelName: modelId };
     rememberRecentModel(providerId, modelId);
     updateModelButton();
+    renderHud();
+    if (hudState.apiVersion === 'v2') refreshHud();
   }
 
   // 최근 모델은 펼쳐서, 나머지는 provider별로 접어서 보여주는 목록.
@@ -1897,9 +2347,11 @@ I18N.ready.then(function() {
           const sw = await sendMessageToBackground('switch-session', { sessionId: s.id, tabId: currentTabId });
           if (!sw?.success) throw new Error(sw?.error || 'switch failed');
           currentSessionId = s.id;
+          resetHudContext();
           messageDiv.remove();
           refreshWorkingDirectory(); // 불러온 세션의 원래 폴더
           await loadAndRenderHistory(s.id, { id: currentTabId, title: '' });
+          refreshHud();
           addBotMessage(t('세션을 불러왔습니다: {title}', { title: s.title || s.id }));
         } catch (e) {
           addErrorMessage(t('세션 전환 실패: {error}', { error: t(e.message) }));
@@ -2002,6 +2454,8 @@ I18N.ready.then(function() {
       try {
         const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: currentTabId });
         currentSessionId = result.success ? result.sessionId : null;
+        resetHudContext();
+        refreshHud();
         await refreshWorkingDirectory(); // 새 세션은 마지막으로 고른 폴더로 시작한다
         addBotMessage(t('새 세션을 시작했습니다.'));
       } catch {
@@ -2410,7 +2864,11 @@ I18N.ready.then(function() {
 
   function updateConnectionStatus(status) {
     connectionStatus = status;
-    if (status !== 'connected') setRuntimeBadge(null);
+    if (status !== 'connected') {
+      setRuntimeBadge(null);
+      closeHudPopover();
+      renderHud();
+    }
     header.classList.remove('connected', 'connecting');
     inputArea.classList.remove('disabled');
     // 연결·하드 재시작 중에는 MCP/설정 메뉴와 입력을 막고, 끝나면 다시 활성화한다.
@@ -2912,6 +3370,7 @@ I18N.ready.then(function() {
     if (!mcpDropdown.classList.contains('hidden')) renderMcpDropdown();
     renderSettingsDropdown();
     refreshAllQuickActionRows();
+    renderHud();
   }
 
   // 서버 프로세스가 실제로 가진 프록시(WSL만 조회 가능). host가 powershell/wsl.exe를 여러 번 띄워 느리므로
@@ -4531,6 +4990,9 @@ I18N.ready.then(function() {
     } else if (message.action === 'message-part' && message.sessionId === currentSessionId
                && message.part?.kind === 'turn-start') {
       if (isLoading) handleTurnStart(message.part);
+    } else if (message.action === 'message-part' && message.sessionId === currentSessionId
+               && message.part?.kind === 'usage') {
+      applyLiveUsagePart(message.part);
     } else if (message.action === 'message-part' && message.sessionId === currentSessionId) {
       const part = message.part || {};
       notePageFetchPart(part);
@@ -4636,6 +5098,7 @@ I18N.ready.then(function() {
       flushLocalQueue();
       if (!message.error) showPageReadOffer(); // 대기 메시지를 이어 보냈으면(isLoading) 그 응답이 끝난 뒤
       else pageReadOffer = null;
+      refreshHud({ forceLimits: true });
     } else if (message.action === 'quick-actions-updated') {
       refreshAllQuickActionRows();
     }

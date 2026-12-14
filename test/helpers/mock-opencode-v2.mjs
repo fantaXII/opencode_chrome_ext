@@ -50,6 +50,9 @@ export async function startMockOpencodeV2({ password = null, version = '2.3.2', 
     reloads: [],         // POST /api/location/reload의 x-opencode-directory(없으면 null)
     sessionListRequests: [], // GET /api/session 쿼리
     listHeaders: {},     // 경로 -> 마지막 x-opencode-directory
+    usageLimits: null,   // GET /api/experimental/usage/limits의 data
+    usageLimitsStatus: 200,
+    contextUsage: {},    // sessionId -> GET /api/experimental/session/{id}/context/usage의 data
     // (sessionId, body) => void. 기본은 아무 일도 하지 않는다(테스트가 replay로 이벤트를 보낸다)
     onPrompt: () => {}
   };
@@ -114,6 +117,15 @@ export async function startMockOpencodeV2({ password = null, version = '2.3.2', 
     if (p === '/api/command') return list(state.commands);
     if (p === '/api/skill') return list(state.skills);
     if (p === '/api/mcp') return list(state.mcp);
+    if (p === '/api/experimental/usage/limits' && req.method === 'GET') {
+      state.listHeaders[p] = req.headers['x-opencode-directory'] || null;
+      if (state.usageLimitsStatus !== 200) return json(res, state.usageLimitsStatus, { message: 'usage limits unavailable' });
+      return json(res, 200, { location: loc, data: state.usageLimits });
+    }
+    if ((m = p.match(/^\/api\/experimental\/session\/([^/]+)\/context\/usage$/)) && req.method === 'GET') {
+      const sid = decodeURIComponent(m[1]);
+      return json(res, 200, { data: state.contextUsage[sid] || null });
+    }
     if ((m = p.match(/^\/api\/experimental\/mcp\/([^/]+)\/(connect|disconnect)$/)) && req.method === 'POST') {
       const name = decodeURIComponent(m[1]);
       state.mcpToggles.push({ name, action: m[2], directory: req.headers['x-opencode-directory'] || null });

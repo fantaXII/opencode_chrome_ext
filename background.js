@@ -15,7 +15,7 @@ import { createKeepAlive, createPendingStore, recoverPendingPrompt, sessionStatu
 import { createSubagentTracker } from './lib/subagent-progress.mjs';
 import { QUICK_ACTION_LIMITS, normalizeQuickActions, upsertQuickAction, removeQuickAction, setQuickActionEnabled, enableAllBuiltins, moveQuickAction, isQuickActionVisible, hostnameOf, exportQuickActions, parseQuickActionsFile, mergeQuickActions } from './lib/quick-actions.mjs';
 import { createPasswordStore, createServerFetch, probeV2 } from './lib/opencode-api.mjs';
-import { createV2EventAdapter, v2ActiveToStatusMap, flattenV2History, v2FallbackFromMessages, v2PermissionToAsk, v2FormToAsk, v2FormAnswer, v2List, v2ModelsToProviders, v2DefaultModel, v2AgentsToV1, v2CommandsToV1, v2McpToV1, v2SessionToV1 } from './lib/opencode-v2.mjs';
+import { createV2EventAdapter, v2ActiveToStatusMap, flattenV2History, v2FallbackFromMessages, v2PermissionToAsk, v2FormToAsk, v2FormAnswer, v2List, v2ModelsToProviders, v2DefaultModel, v2AgentsToV1, v2CommandsToV1, v2McpToV1, v2SessionToV1, v2ContextUsageToHud, v2UsageLimitsToHud, v1MessagesToHudContext } from './lib/opencode-v2.mjs';
 
 // 응답 대기 중 SW가 30초 idle로 종료되면 SSE 스트림·타임아웃이 함께 사라져 UI가 멈춘다.
 // → 대기 중에는 주기적으로 확장 API를 호출해 종료를 막고, 그래도 죽으면 재시작 시 복구한다.
@@ -100,6 +100,9 @@ let currentActiveTabId = null;     // 현재 사이드패널이 보여주고 있
 let currentSessionId = null;
 let eventSources = new Map();
 let selectedModel = null; // { providerID, modelID }
+const USAGE_LIMITS_TTL_MS = 30_000;
+const usageLimitsCache = new Map(); // `${port}|${dir || ''}` -> { limits, fetchedAt }
+const sessionUsageCost = new Map(); // sessionId -> number (v2 session.usage.updated)
 
 // 저장된 모델 복원 (SW 재시작 시에도 유지)
 chrome.storage.local.get('selectedModel').then(({ selectedModel: saved }) => {
@@ -2059,6 +2062,77 @@ async function fetchStatusMap(port, directory, timeoutMs = 5000) {
   }
 }
 
+async function fetchUsageLimits(port, directory, { force = false, headers = {} } = {}) {
+  if (!port || (await apiFor(port)) !== 'v2') {
+    return { limits: null, supported: false };
+  }
+  const key = `${port}|${directory || ''}`;
+  const cached = usageLimitsCache.get(key);
+  if (!force && cached && Date.now() - cached.fetchedAt < USAGE_LIMITS_TTL_MS) {
+    return { limits: cached.limits, supported: true };
+  }
+  try {
+    const res = await ocFetch(`http://127.0.0.1:${port}/api/experimental/usage/limits`, {
+      headers,
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!res.ok) return { limits: null, supported: true, error: `status ${res.status}` };
+    const limits = v2UsageLimitsToHud(await res.json());
+    usageLimitsCache.set(key, { limits, fetchedAt: Date.now() });
+    return { limits, supported: true };
+  } catch (e) {
+    return { limits: null, supported: true, error: e.message };
+  }
+}
+
+async function fetchSessionHud(sessionId, { forceLimits = false } = {}) {
+  const session = sessionId ? sessions.get(sessionId) : null;
+  const port = session?.port || serverState.port;
+  if (!port) return { success: false, error: 'no server' };
+
+  const apiVersion = await apiFor(port);
+  const dir = sessionId ? await getSessionDirectory(sessionId, port) : await getWorkingDirectory();
+  const dirHeader = buildDirectoryHeader(dir);
+  const headers = dirHeader ? { 'x-opencode-directory': dirHeader } : {};
+
+  if (apiVersion === 'v2') {
+    const fetchCtx = async () => {
+      if (!sessionId) return null;
+      try {
+        const res = await ocFetch(`http://127.0.0.1:${port}/api/experimental/session/${encodeURIComponent(sessionId)}/context/usage`, {
+          headers,
+          signal: AbortSignal.timeout(4000)
+        });
+        if (!res.ok) return null;
+        const ctx = v2ContextUsageToHud(await res.json());
+        if (ctx && sessionUsageCost.has(sessionId)) {
+          ctx.sessionCost = sessionUsageCost.get(sessionId);
+        }
+        return ctx;
+      } catch {
+        return null;
+      }
+    };
+    const [context, lim] = await Promise.all([
+      fetchCtx(),
+      fetchUsageLimits(port, dirHeader || '', { force: forceLimits, headers })
+    ]);
+    return { success: true, apiVersion, context, limits: lim.limits, limitsSupported: lim.supported, fetchedAt: Date.now() };
+  }
+
+  let context = null;
+  if (sessionId) {
+    try {
+      const res = await ocFetch(`http://127.0.0.1:${port}/session/${encodeURIComponent(sessionId)}/message`, {
+        headers,
+        signal: AbortSignal.timeout(4000)
+      });
+      if (res.ok) context = v1MessagesToHudContext(await res.json());
+    } catch { /* ignore */ }
+  }
+  return { success: true, apiVersion, context, limits: null, limitsSupported: false, fetchedAt: Date.now() };
+}
+
 /**
  * 세션이 서버에 실제로 아직 존재하는지 가볍게 확인한다.
  * GET /session/{id}는 존재 시 200, 없으면 404를 반환한다(실측 확인).
@@ -2578,6 +2652,17 @@ function subscribeToEvents(sessionId, port, onChunk, onComplete, onPart, { direc
                       chrome.storage.local.set({ selectedModel }).catch(() => {});
                       console.log('모델 정보 저장됨:', selectedModel);
                     }
+                    if (info.tokens) {
+                      onPart?.({ kind: 'usage', sessionID: sessionId, stepTokens: info.tokens, stepCost: typeof info.cost === 'number' ? info.cost : null });
+                    }
+                  }
+                  break;
+                }
+                case 'session.usage': {
+                  const p = evt.properties;
+                  if (p?.sessionID === sessionId) {
+                    if (typeof p.sessionCost === 'number') sessionUsageCost.set(sessionId, p.sessionCost);
+                    onPart?.({ kind: 'usage', ...p });
                   }
                   break;
                 }
@@ -3454,6 +3539,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const modelPort = (message.sessionId && sessions.get(message.sessionId)?.port) || serverState.port;
           if (message.sessionId && modelPort && (await apiFor(modelPort)) === 'v2') await ensureV2SessionModel(modelPort, message.sessionId);
           sendResponse({ success: true });
+          break;
+        }
+
+        case 'get-hud-status': {
+          const hud = await fetchSessionHud(message.sessionId || currentSessionId, { forceLimits: !!message.forceLimits });
+          sendResponse(hud);
+          break;
+        }
+
+        case 'get-usage-limits': {
+          const limPort = (message.sessionId && sessions.get(message.sessionId)?.port) || serverState.port;
+          if (!limPort) { sendResponse({ limits: null, supported: false }); break; }
+          const dir = message.sessionId ? await getSessionDirectory(message.sessionId, limPort) : await getWorkingDirectory();
+          const dirHeader = buildDirectoryHeader(dir);
+          const lim = await fetchUsageLimits(limPort, dirHeader || '', {
+            force: !!message.force,
+            headers: dirHeader ? { 'x-opencode-directory': dirHeader } : {}
+          });
+          sendResponse(lim);
           break;
         }
 

@@ -393,6 +393,32 @@
     '기본 버튼은 고칠 수 없습니다.': 'Default buttons cannot be edited.',
     '버튼은 최대 {max}개까지 만들 수 있습니다.': 'You can create up to {max} buttons.',
     '세션이 없습니다.': 'No session.',
+
+    // ---- HUD (컨텍스트 · 사용 한도 · 리셋) ----
+    '사용량 및 컨텍스트': 'Usage and context',
+    '사용량 · 컨텍스트': 'Usage & Context',
+    '새로고침': 'Refresh',
+    '새로고침 중…': 'Refreshing…',
+    '컨텍스트': 'Context',
+    '자동 압축 기준': 'Auto-compact trigger',
+    '압축 횟수': 'Compactions',
+    '캐시 적중': 'Cache hit',
+    '캐시': 'Cache',
+    '세션 토큰': 'Session tokens',
+    '세션 비용': 'Session cost',
+    '사용 한도': 'Usage limits',
+    '5시간 한도': '5-hour limit',
+    '주간 한도': 'Weekly limit',
+    '월간 한도': 'Monthly limit',
+    '주간': 'Weekly',
+    '예산': 'Budget',
+    '리셋': 'Resets',
+    '한도 도달': 'Limit reached',
+    '입력': 'in',
+    '출력': 'out',
+    '추론': 'reason',
+    'OpenCode Console / Go에 로그인하면 5시간·주간·월간 한도와 리셋 시간이 표시됩니다.': 'Sign in to OpenCode Console / Go to see 5-hour, weekly, and monthly limits with reset times.',
+    '5시간·주간 한도 조회는 opencode 2.x에서 지원됩니다.': '5-hour and weekly usage limits require opencode 2.x.'
   };
 
   let lang = 'ko';

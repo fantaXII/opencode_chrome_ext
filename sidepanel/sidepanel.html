@@ -84,6 +84,10 @@
         <span id="loading-text" data-i18n>응답 대기 중...</span>
       </div>
       <div id="attachments-bar" class="attachments-bar hidden"></div>
+      <div class="hud-wrapper" id="hud-wrapper">
+        <button type="button" id="hud-bar" class="hud-bar hidden" aria-expanded="false" aria-controls="hud-popover"></button>
+        <div id="hud-popover" class="hud-popover hidden" role="dialog" aria-label="사용량 및 컨텍스트" data-i18n-aria-label></div>
+      </div>
       <div class="selectors-wrapper">
         <div class="agent-model-row">
           <div class="agent-bar" id="agent-bar" title="Shift+Tab으로 에이전트 변경" data-i18n-title>
@@ -187,6 +191,7 @@
   <script src="highlight.min.js"></script>
   <script src="render-scheduler.js"></script>
   <script src="block-state.js"></script>
+  <script src="hud-state.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>
