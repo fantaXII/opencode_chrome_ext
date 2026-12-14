@@ -16,6 +16,7 @@ import { createSubagentTracker } from './lib/subagent-progress.mjs';
 import { QUICK_ACTION_LIMITS, normalizeQuickActions, upsertQuickAction, removeQuickAction, setQuickActionEnabled, enableAllBuiltins, moveQuickAction, isQuickActionVisible, hostnameOf, exportQuickActions, parseQuickActionsFile, mergeQuickActions } from './lib/quick-actions.mjs';
 import { createPasswordStore, createServerFetch, probeV2 } from './lib/opencode-api.mjs';
 import { createV2EventAdapter, v2ActiveToStatusMap, flattenV2History, v2FallbackFromMessages, v2PermissionToAsk, v2FormToAsk, v2FormAnswer, v2List, v2ModelsToProviders, v2DefaultModel, v2AgentsToV1, v2CommandsToV1, v2McpToV1, v2SessionToV1, v2ContextUsageToHud, v2UsageLimitsToHud, v1MessagesToHudContext } from './lib/opencode-v2.mjs';
+import { extractMermaidFromTool } from './lib/mermaid-extract.mjs';
 
 // 응답 대기 중 SW가 30초 idle로 종료되면 SSE 스트림·타임아웃이 함께 사라져 UI가 멈춘다.
 // → 대기 중에는 주기적으로 확장 API를 호출해 종료를 막고, 그래도 죽으면 재시작 시 복구한다.
@@ -1953,15 +1954,32 @@ async function getSessionHistory(sessionId) {
     const raw = await res.json();
     const messages = (raw || [])
       .filter(m => m.info?.role === 'user' || m.info?.role === 'assistant')
-      .map(m => ({
-        role: m.info.role,
-        id: m.info.id,
-        parentID: m.info.parentID || null,
-        text: (m.parts || [])
-          .filter(p => p.type === 'text' && typeof p.text === 'string')
-          .map(p => p.text)
-          .join('')
-      }));
+      .map(m => {
+        const diagrams = [];
+        if (m.info.role === 'assistant') {
+          for (const p of m.parts || []) {
+            if (p?.type !== 'tool') continue;
+            const extracted = extractMermaidFromTool({
+              tool: p.tool,
+              title: p.state?.title,
+              input: p.state?.input,
+              output: p.state?.output,
+              metadata: p.state?.metadata
+            });
+            if (extracted) diagrams.push({ tool: p.tool || 'tool', ...extracted });
+          }
+        }
+        return {
+          role: m.info.role,
+          id: m.info.id,
+          parentID: m.info.parentID || null,
+          text: (m.parts || [])
+            .filter(p => p.type === 'text' && typeof p.text === 'string')
+            .map(p => p.text)
+            .join(''),
+          ...(diagrams.length > 0 && { diagrams })
+        };
+      });
 
     // 진행 중인 응답이 있으면 사이드패널이 이어 그릴 수 있게 상태를 함께 준다(기록을 읽은 뒤에 찍어 더 최신이다).
     const ctrl = eventSources.get(sessionId);

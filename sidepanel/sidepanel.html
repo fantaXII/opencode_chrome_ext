@@ -153,6 +153,22 @@
     </div>
   </div>
 
+  <div id="mermaid-modal" class="mermaid-modal hidden" role="dialog" aria-modal="true" aria-labelledby="mermaid-modal-title">
+    <div class="mermaid-modal-header">
+      <span id="mermaid-modal-title" class="mermaid-modal-title">mermaid</span>
+      <div class="mermaid-modal-actions">
+        <button type="button" id="mermaid-zoom-out" class="mermaid-btn" title="축소" aria-label="축소" data-i18n-title data-i18n-aria-label>−</button>
+        <button type="button" id="mermaid-zoom-reset" class="mermaid-btn" title="원래 크기" data-i18n-title>100%</button>
+        <button type="button" id="mermaid-zoom-in" class="mermaid-btn" title="확대" aria-label="확대" data-i18n-title data-i18n-aria-label>+</button>
+        <button type="button" id="mermaid-modal-copy" class="mermaid-btn" data-i18n>복사</button>
+        <button type="button" id="mermaid-modal-close" class="mermaid-btn" title="닫기" aria-label="닫기" data-i18n-title data-i18n-aria-label>×</button>
+      </div>
+    </div>
+    <div id="mermaid-modal-viewport" class="mermaid-modal-viewport">
+      <div id="mermaid-modal-canvas" class="mermaid-modal-canvas"></div>
+    </div>
+  </div>
+
   <div id="native-host-guide" class="native-host-guide hidden">
     <div class="guide-content">
       <div class="guide-icon">
@@ -192,6 +208,7 @@
   <script src="render-scheduler.js"></script>
   <script src="block-state.js"></script>
   <script src="hud-state.js"></script>
+  <script src="mermaid-utils.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

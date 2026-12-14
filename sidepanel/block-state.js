@@ -25,6 +25,7 @@ function upsertToolPart(blocks, part) {
     existing.input = part.input ?? existing.input;
     existing.output = part.output ?? existing.output;
     existing.title = part.title ?? existing.title;
+    if (part.metadata !== undefined) existing.metadata = part.metadata;
   } else {
     blocks.push({
       type: 'tool',
@@ -34,6 +35,7 @@ function upsertToolPart(blocks, part) {
       input: part.input,
       output: part.output,
       title: part.title,
+      ...(part.metadata !== undefined && { metadata: part.metadata }),
     });
   }
   return blocks;

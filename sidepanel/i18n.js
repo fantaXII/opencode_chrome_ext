@@ -418,7 +418,18 @@
     '출력': 'out',
     '추론': 'reason',
     'OpenCode Console / Go에 로그인하면 5시간·주간·월간 한도와 리셋 시간이 표시됩니다.': 'Sign in to OpenCode Console / Go to see 5-hour, weekly, and monthly limits with reset times.',
-    '5시간·주간 한도 조회는 opencode 2.x에서 지원됩니다.': '5-hour and weekly usage limits require opencode 2.x.'
+    '5시간·주간 한도 조회는 opencode 2.x에서 지원됩니다.': '5-hour and weekly usage limits require opencode 2.x.',
+
+    // ---- Mermaid 다이어그램 ----
+    '확대': 'Expand',
+    '확대 보기': 'Expand diagram',
+    '코드': 'Code',
+    '다이어그램': 'Diagram',
+    '다이어그램 그리는 중…': 'Rendering diagram…',
+    '다이어그램을 그릴 수 없어 원본 코드를 표시합니다': 'Could not render diagram; showing source code.',
+    '축소': 'Zoom out',
+    '원래 크기': 'Reset zoom',
+    '닫기': 'Close'
   };
 
   let lang = 'ko';
