@@ -3753,11 +3753,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         // Web Store에 새 버전이 있는지 Chrome에 확인을 요청한다(받아 두기만 하고 적용은 reload 때).
-        // 압축 해제로 로드한 개발용 확장은 항상 no_update/에러가 돌아온다.
+        // 압축 해제로 로드한 로컬(개발용) 설치본은 update_url이 없거나 installType === 'development'이므로
+        // requestUpdateCheck()를 호출해도 throttled가 되므로 먼저 구분해 안내한다.
         case 'check-extension-update': {
           try {
-            const { status, details } = await chrome.runtime.requestUpdateCheck();
-            const version = details?.version || null;
+            const manifest = chrome.runtime.getManifest?.() || {};
+            let installType = null;
+            try {
+              const selfInfo = await chrome.management?.getSelf?.();
+              installType = selfInfo?.installType || null;
+            } catch { /* management 미지원 환경 무시 */ }
+            if (installType === 'development' || !manifest.update_url) {
+              debugLog('INFO', `check-extension-update: unpacked (installType=${installType || 'unknown'})`);
+              sendResponse({ success: true, status: 'unpacked', version: null });
+              break;
+            }
+            const res = await chrome.runtime.requestUpdateCheck();
+            const status = res?.status || 'no_update';
+            const version = res?.version || res?.details?.version || null;
             if (status === 'update_available' && version) {
               await chrome.storage.local.set({ pendingUpdate: { version } });
             }

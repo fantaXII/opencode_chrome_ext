@@ -32,7 +32,7 @@ function noopApi() {
   return new Proxy(fn, { get: (t, k) => (k === 'then' ? undefined : noopApi()), apply: () => Promise.resolve(undefined) });
 }
 
-function createChromeStub({ local = {}, session = {}, nativeMessage = null, tabsQuery = null, scripting = null } = {}) {
+function createChromeStub({ local = {}, session = {}, nativeMessage = null, tabsQuery = null, scripting = null, manifest = null, requestUpdateCheck = null, management = null } = {}) {
   const sent = [];       // background → 사이드패널로 보낸 메시지 (chrome.runtime.sendMessage)
   const sidePanelCalls = []; // chrome.sidePanel.setOptions 호출 인자
   const tabRemovedListeners = [];
@@ -40,7 +40,7 @@ function createChromeStub({ local = {}, session = {}, nativeMessage = null, tabs
   const runtime = {
     id: 'test-extension',
     lastError: undefined,
-    getManifest: () => ({ version: '0.0.0' }),
+    getManifest: () => ({ version: '0.0.0', ...(manifest || {}) }),
     getPlatformInfo: async () => ({ os: 'linux' }),
     sendMessage: (msg) => { sent.push({ at: Date.now(), ...msg }); return Promise.resolve(); },
     // 기본은 host 미설치. nativeMessage(msg)를 주면 그 응답을 돌려준다(throw하면 오류).
@@ -50,12 +50,13 @@ function createChromeStub({ local = {}, session = {}, nativeMessage = null, tabs
     },
     onMessage: { addListener: (fn) => { onMessage = fn; } },
     onInstalled: noopApi(), onStartup: noopApi(), onUpdateAvailable: noopApi(),
-    requestUpdateCheck: noopApi(), reload: noopApi()
+    requestUpdateCheck: requestUpdateCheck || noopApi(), reload: noopApi()
   };
   const chrome = new Proxy({
     runtime,
     storage: { local: createStorageArea(local), session: createStorageArea(session), onChanged: noopApi() },
     ...(scripting && { scripting }),
+    ...(management && { management }),
     tabs: new Proxy({ query: tabsQuery || (async () => []), onRemoved: { addListener: (fn) => tabRemovedListeners.push(fn) } },
       { get: (t, k) => t[k] ?? noopApi() }),
     sidePanel: new Proxy({ setOptions: (o) => { sidePanelCalls.push(o); return Promise.resolve(); } },
@@ -73,7 +74,7 @@ function createChromeStub({ local = {}, session = {}, nativeMessage = null, tabs
  * @param {object} [opts.scripting]  chrome.scripting 대체 (예: { executeScript }) — 페이지 본문 읽기 테스트용
  * @param {object} [opts.session]  chrome.storage.session 초기값 — SW가 다시 뜬 상황(복구할 기록이 남아 있음)을 만든다
  */
-export async function loadBackground({ port, constants = {}, local = {}, session = {}, nativeMessage = null, tabsQuery = null, scripting = null, sourcePath = path.join(ROOT, 'background.js') }) {
+export async function loadBackground({ port, constants = {}, local = {}, session = {}, nativeMessage = null, tabsQuery = null, scripting = null, manifest = null, requestUpdateCheck = null, management = null, sourcePath = path.join(ROOT, 'background.js') }) {
   let src = fs.readFileSync(sourcePath, 'utf8');
   const replace = (re, to, label) => {
     if (!re.test(src)) throw new Error(`harness: background.js에서 ${label}을(를) 찾지 못했다`);
@@ -91,7 +92,7 @@ export async function loadBackground({ port, constants = {}, local = {}, session
   const file = path.join(dir, `background.${++loadSeq}.mjs`);
   fs.writeFileSync(file, src);
 
-  const stub = createChromeStub({ local, session, nativeMessage, tabsQuery, scripting });
+  const stub = createChromeStub({ local, session, nativeMessage, tabsQuery, scripting, manifest, requestUpdateCheck, management });
   globalThis.chrome = stub.chrome;
   // background.js는 console.log를 많이 남긴다. 테스트 출력이 묻히지 않게 끈다.
   const origLog = console.log;

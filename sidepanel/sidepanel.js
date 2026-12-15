@@ -3740,9 +3740,14 @@ I18N.ready.then(function() {
       try {
         const res = await sendMessageToBackground('check-extension-update');
         if (!res.success) updateCheckText = t('확인 실패: {error}', { error: res.error });
-        else if (res.status === 'update_available') updateCheckText = t('새 버전 v{version}을 받았습니다.', { version: res.version || '' });
-        else if (res.status === 'throttled') updateCheckText = t('잠시 후 다시 시도해 주세요.');
-        else updateCheckText = t('최신 버전입니다.');
+        else if (res.status === 'unpacked') updateCheckText = t('로컬(개발용) 설치본은 자동 업데이트되지 않습니다. Chrome Web Store에서 설치하거나 새 폴더를 로드해 주세요.');
+        else if (res.status === 'update_available') {
+          updateCheckText = res.version
+            ? t('새 버전 v{version}을 받았습니다.', { version: res.version })
+            : t('새 버전을 받았습니다.');
+        } else if (res.status === 'throttled') {
+          updateCheckText = t("Chrome의 업데이트 확인 제한 중입니다. 바로 업데이트하려면 chrome://extensions에서 '업데이트'를 눌러 주세요.");
+        } else updateCheckText = t('최신 버전입니다.');
       } catch (e) {
         updateCheckText = t('확인 실패: {error}', { error: e.message });
       }
