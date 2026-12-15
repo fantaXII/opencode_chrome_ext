@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.29.0...v2.29.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* 확장 업데이트 확인 시 버전 파싱 누락·로컬 설치본 오판·throttled 안내 개선 ([34eb7e4](https://github.com/fantaXII/opencode_chrome_ext/commit/34eb7e4695067fbb18e1e880a4af55d74d4e6fc4))
+
 # [2.29.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.28.0...v2.29.0) (2026-12-15)
 
 
