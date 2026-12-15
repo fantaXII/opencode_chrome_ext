@@ -1,5 +1,17 @@
 # Changelog
 
+# [2.29.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.28.0...v2.29.0) (2026-12-15)
+
+
+### Bug Fixes
+
+* Mermaid SVG 2차 정화 시 foreignObject 라벨이 삭제되는 버그 수정 ([33881f2](https://github.com/fantaXII/opencode_chrome_ext/commit/33881f262954e87814a5785681adf6749ecebd60))
+
+
+### Features
+
+* Mermaid 스트리밍 중 렌더링 플레이스홀더 표시 및 펜스 완료 즉시 렌더링 ([94928d4](https://github.com/fantaXII/opencode_chrome_ext/commit/94928d436734d8b962ae34f98f2f172d5e6c3dae))
+
 # [2.28.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.27.0...v2.28.0) (2026-12-14)
 
 
