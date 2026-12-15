@@ -4880,13 +4880,9 @@ I18N.ready.then(function() {
   // ============================================
   // Mermaid 지연 로드 · 보안 정화 · 테마 동기화 · 확대 모달
   // ============================================
-  const MERMAID_SVG_SANITIZE_CONFIG = {
-    USE_PROFILES: { svg: true, svgFilters: true },
-    ADD_TAGS: ['foreignObject', 'div', 'span', 'p', 'br', 'b', 'i', 'em', 'strong', 'ul', 'ol', 'li'],
-    ADD_ATTR: ['xmlns', 'xmlns:xlink', 'dominant-baseline', 'text-anchor', 'marker-end', 'marker-start', 'viewBox', 'preserveAspectRatio'],
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'img', 'image', 'audio', 'video', 'link', 'meta', 'base', 'use'],
-    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'formaction', 'action', 'ping', 'srcset', 'xlink:href'],
-  };
+  const sanitizeMermaidSvg = typeof DOMPurify !== 'undefined'
+    ? createMermaidSvgSanitizer(DOMPurify, window)
+    : () => '';
 
   let mermaidLoadPromise = null;
   let mermaidRenderSeq = 0;
@@ -4922,14 +4918,9 @@ I18N.ready.then(function() {
       securityLevel: 'strict',
       suppressErrorRendering: true,
       theme,
-      flowchart: { useMaxWidth: true, htmlLabels: true },
+      htmlLabels: true,
+      flowchart: { useMaxWidth: true },
     });
-  }
-
-  function sanitizeMermaidSvg(svgStr) {
-    const cssCleaned = sanitizeMermaidSvgCss(svgStr || '');
-    if (typeof DOMPurify === 'undefined') return '';
-    return DOMPurify.sanitize(cssCleaned, MERMAID_SVG_SANITIZE_CONFIG);
   }
 
   async function renderMermaidInto(viewportEl, source, { onError } = {}) {

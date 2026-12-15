@@ -144,6 +144,76 @@ function sanitizeMermaidSvgCss(svgHtml) {
     });
 }
 
+const MERMAID_SVG_SANITIZE_CONFIG = {
+  USE_PROFILES: { svg: true, svgFilters: true },
+  ADD_TAGS: [
+    'foreignObject', 'div', 'span', 'p', 'br', 'b', 'i', 'em', 'strong',
+    'ul', 'ol', 'li', 'code', 'pre', 'sub', 'sup', 's', 'del', 'u', 'small', 'hr'
+  ],
+  ADD_ATTR: [
+    'xmlns', 'xmlns:xlink', 'dominant-baseline', 'text-anchor',
+    'marker-end', 'marker-start', 'marker-mid', 'viewBox', 'preserveAspectRatio'
+  ],
+  FORBID_TAGS: [
+    'script', 'iframe', 'object', 'embed', 'form', 'input', 'button',
+    'textarea', 'select', 'img', 'image', 'audio', 'video', 'link',
+    'meta', 'base', 'use', 'math', 'noscript', 'noembed', 'noframes',
+    'template', 'annotation-xml'
+  ],
+  FORBID_ATTR: [
+    'onerror', 'onload', 'onclick', 'onmouseover', 'onfocus',
+    'formaction', 'action', 'ping', 'srcset', 'xlink:href'
+  ],
+  // DOMPurify 3.x는 키를 소문자로 조회한다(mXSS 방어를 위해 기본값에는 annotation-xml만 포함).
+  HTML_INTEGRATION_POINTS: { foreignobject: true },
+};
+
+function _isInsideForeignObject(node) {
+  let p = node && node.parentNode;
+  while (p) {
+    if (String(p.tagName || '').toLowerCase() === 'foreignobject') return true;
+    p = p.parentNode;
+  }
+  return false;
+}
+
+/**
+ * Mermaid SVG 전용 DOMPurify 정화 함수를 생성한다.
+ * 전역 DOMPurify 싱글턴의 HTML_INTEGRATION_POINTS 상태를 오염시키지 않도록
+ * 팩토리 호출로 분리된 인스턴스를 사용한다.
+ */
+function createMermaidSvgSanitizer(domPurify, win) {
+  if (!domPurify) return () => '';
+  const purifier = typeof domPurify === 'function' ? domPurify(win) : domPurify;
+  if (purifier && typeof purifier.addHook === 'function') {
+    purifier.addHook('afterSanitizeElements', (node) => {
+      if (!node || node.nodeType !== 1) return;
+      const tag = String(node.tagName || '').toLowerCase();
+      if ((tag === 'style' || tag === 'title' || tag === 'desc' || tag === 'svg') && _isInsideForeignObject(node)) {
+        if (node.parentNode && typeof node.parentNode.removeChild === 'function') {
+          node.parentNode.removeChild(node);
+        }
+      }
+    });
+    purifier.addHook('afterSanitizeAttributes', (node) => {
+      if (!node || String(node.tagName || '').toUpperCase() !== 'A') return;
+      const href = node.getAttribute('href') || '';
+      if (/^(https?:|mailto:)/i.test(href)) {
+        node.setAttribute('target', '_blank');
+        node.setAttribute('rel', 'noopener noreferrer');
+        node.setAttribute('title', href);
+      } else {
+        node.removeAttribute('href');
+      }
+    });
+  }
+  return function sanitizeMermaidSvg(svgStr) {
+    const cssCleaned = sanitizeMermaidSvgCss(svgStr || '');
+    if (!purifier || typeof purifier.sanitize !== 'function') return '';
+    return purifier.sanitize(cssCleaned, MERMAID_SVG_SANITIZE_CONFIG);
+  };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     isDiagramToolName,
@@ -151,5 +221,7 @@ if (typeof module !== 'undefined') {
     looksLikeMermaid,
     extractMermaidFromTool,
     sanitizeMermaidSvgCss,
+    MERMAID_SVG_SANITIZE_CONFIG,
+    createMermaidSvgSanitizer,
   };
 }
