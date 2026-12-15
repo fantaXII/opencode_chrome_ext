@@ -24,6 +24,50 @@ function stripMermaidFence(str) {
   return m ? m[1].trim() : trimmed;
 }
 
+/**
+ * CommonMark 펜스 코드 블록 규칙에 따라 마크다운 문자열의 mermaid 펜스를 스캔한다.
+ * 스트리밍 중 닫히지 않은 펜스({ closed: false })와 닫힌 펜스({ closed: true })를 구분한다.
+ */
+function scanMermaidFences(markdown) {
+  const lines = String(markdown || '').split(/\r?\n/);
+  const result = [];
+  let openFence = null;
+
+  for (const line of lines) {
+    if (!openFence) {
+      const m = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+      if (!m) continue;
+      const fence = m[1];
+      const info = m[2] || '';
+      // CommonMark: 백틱 펜스의 info string에는 백틱을 포함할 수 없다.
+      if (fence[0] === '`' && info.includes('`')) continue;
+      const lang = info.trim().split(/[\s{]/)[0].toLowerCase();
+      openFence = {
+        char: fence[0],
+        len: fence.length,
+        isMermaid: lang === 'mermaid',
+        lines: [],
+      };
+      continue;
+    }
+
+    const closeRe = new RegExp(`^ {0,3}${openFence.char}{${openFence.len},}[ \\t]*$`);
+    if (closeRe.test(line)) {
+      if (openFence.isMermaid) {
+        result.push({ closed: true, source: openFence.lines.join('\n').trim() });
+      }
+      openFence = null;
+    } else if (openFence.isMermaid) {
+      openFence.lines.push(line);
+    }
+  }
+
+  if (openFence && openFence.isMermaid) {
+    result.push({ closed: false, source: openFence.lines.join('\n').trim() });
+  }
+  return result;
+}
+
 function looksLikeMermaid(str) {
   if (typeof str !== 'string') return false;
   let s = str.replace(/^\uFEFF/, '').trim();
@@ -218,6 +262,7 @@ if (typeof module !== 'undefined') {
   module.exports = {
     isDiagramToolName,
     stripMermaidFence,
+    scanMermaidFences,
     looksLikeMermaid,
     extractMermaidFromTool,
     sanitizeMermaidSvgCss,

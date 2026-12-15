@@ -425,6 +425,7 @@
     '확대 보기': 'Expand diagram',
     '코드': 'Code',
     '다이어그램': 'Diagram',
+    '다이어그램 그리는 중': 'Rendering diagram',
     '다이어그램 그리는 중…': 'Rendering diagram…',
     '다이어그램을 그릴 수 없어 원본 코드를 표시합니다': 'Could not render diagram; showing source code.',
     '축소': 'Zoom out',

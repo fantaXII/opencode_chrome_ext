@@ -4778,8 +4778,21 @@ I18N.ready.then(function() {
   function updateBlockElement(el, block) {
     if (block.type === 'text') {
       if (el.dataset.raw === block.raw) return; // 원문 불변 시 재파싱 생략 (O(n^2) 방지)
+      const savedReady = new Map();
+      const savedPending = [];
+      el.querySelectorAll('.mermaid-block').forEach((node) => {
+        if (node.dataset.mermaidPending === '1') {
+          savedPending.push(node);
+          return;
+        }
+        const key = node.dataset.mermaidSource || '';
+        const list = savedReady.get(key) || [];
+        list.push(node);
+        savedReady.set(key, list);
+      });
       el.dataset.raw = block.raw;
       el.innerHTML = renderMarkdown(block.raw);
+      upgradeStreamingMermaidBlocks(el, block.raw, savedReady, savedPending);
       return;
     }
     if (block.type === 'tool') {
@@ -4884,10 +4897,29 @@ I18N.ready.then(function() {
     ? createMermaidSvgSanitizer(DOMPurify, window)
     : () => '';
 
+  const MERMAID_CACHE_MAX = 50;
+  const mermaidRenderCache = new Map();
   let mermaidLoadPromise = null;
   let mermaidRenderSeq = 0;
   let mermaidConfiguredTheme = null;
   const mermaidColorScheme = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function getMermaidTheme() {
+    return mermaidColorScheme?.matches ? 'dark' : 'default';
+  }
+
+  function getMermaidCacheKey(source) {
+    return `${getMermaidTheme()}\0${source}`;
+  }
+
+  function setMermaidCache(key, entry) {
+    if (mermaidRenderCache.has(key)) mermaidRenderCache.delete(key);
+    mermaidRenderCache.set(key, entry);
+    while (mermaidRenderCache.size > MERMAID_CACHE_MAX) {
+      const oldestKey = mermaidRenderCache.keys().next().value;
+      mermaidRenderCache.delete(oldestKey);
+    }
+  }
 
   function loadMermaid() {
     if (window.mermaid) return Promise.resolve(window.mermaid);
@@ -4910,7 +4942,7 @@ I18N.ready.then(function() {
   }
 
   function configureMermaid(m) {
-    const theme = mermaidColorScheme?.matches ? 'dark' : 'default';
+    const theme = getMermaidTheme();
     if (mermaidConfiguredTheme === theme) return;
     mermaidConfiguredTheme = theme;
     m.initialize({
@@ -4923,28 +4955,73 @@ I18N.ready.then(function() {
     });
   }
 
-  async function renderMermaidInto(viewportEl, source, { onError } = {}) {
+  function ensureMermaidRendered(source) {
+    const text = String(source || '');
+    if (!text.trim()) {
+      return { status: 'error', svg: '', promise: Promise.resolve() };
+    }
+    const key = getMermaidCacheKey(text);
+    const cached = mermaidRenderCache.get(key);
+    if (cached) {
+      // LRU 갱신
+      setMermaidCache(key, cached);
+      return cached;
+    }
+
     const id = `mmd_${++mermaidRenderSeq}`;
-    try {
-      const m = await loadMermaid();
-      configureMermaid(m);
-      const { svg } = await m.render(id, source);
-      const cleanSvg = sanitizeMermaidSvg(svg);
-      if (!cleanSvg || !cleanSvg.includes('<svg')) {
-        throw new Error('Empty sanitized SVG');
+    const entry = { status: 'pending', svg: '', promise: null };
+    setMermaidCache(key, entry);
+
+    entry.promise = (async () => {
+      try {
+        const m = await loadMermaid();
+        configureMermaid(m);
+        const { svg } = await m.render(id, text);
+        const cleanSvg = sanitizeMermaidSvg(svg);
+        if (!cleanSvg || !cleanSvg.includes('<svg')) {
+          throw new Error('Empty sanitized SVG');
+        }
+        entry.status = 'done';
+        entry.svg = cleanSvg;
+      } catch (err) {
+        document.getElementById(`d${id}`)?.remove();
+        document.getElementById(id)?.remove();
+        entry.status = 'error';
+        entry.svg = '';
+        entry.error = err;
       }
+    })();
+    return entry;
+  }
+
+  function renderMermaidInto(viewportEl, source, { onError } = {}) {
+    const applyDone = (svg) => {
       viewportEl.textContent = '';
-      viewportEl.innerHTML = cleanSvg;
-      viewportEl.dataset.renderedSvg = cleanSvg;
+      viewportEl.innerHTML = svg;
+      viewportEl.dataset.renderedSvg = svg;
       viewportEl.classList.add('ready');
       if (followBottom) scrollToBottom();
-    } catch (err) {
-      document.getElementById(`d${id}`)?.remove();
-      document.getElementById(id)?.remove();
+    };
+    const applyError = (err) => {
       viewportEl.classList.remove('ready');
       delete viewportEl.dataset.renderedSvg;
       onError?.(err);
+    };
+
+    const entry = ensureMermaidRendered(source);
+    if (entry.status === 'done') {
+      applyDone(entry.svg);
+      return;
     }
+    if (entry.status === 'error') {
+      applyError(entry.error);
+      return;
+    }
+    entry.promise.then(() => {
+      if (!viewportEl.isConnected) return;
+      if (entry.status === 'done') applyDone(entry.svg);
+      else applyError(entry.error);
+    });
   }
 
   const mermaidModal = document.getElementById('mermaid-modal');
@@ -5016,7 +5093,7 @@ I18N.ready.then(function() {
   if (mermaidColorScheme?.addEventListener) {
     mermaidColorScheme.addEventListener('change', () => {
       mermaidConfiguredTheme = null;
-      document.querySelectorAll('.mermaid-block').forEach((blockEl) => {
+      document.querySelectorAll('.mermaid-block:not([data-mermaid-pending="1"])').forEach((blockEl) => {
         const source = blockEl.dataset.mermaidSource;
         const viewport = blockEl.querySelector('.mermaid-viewport');
         const errBox = blockEl.querySelector('.mermaid-error');
@@ -5026,6 +5103,77 @@ I18N.ready.then(function() {
           onError: () => { errBox?.classList.remove('hidden'); }
         });
       });
+    });
+  }
+
+  function createMermaidLoadingEl() {
+    const loading = document.createElement('span');
+    loading.className = 'mermaid-loading';
+    loading.textContent = t('다이어그램 그리는 중');
+    const dots = document.createElement('span');
+    dots.className = 'mermaid-loading-dots';
+    dots.setAttribute('aria-hidden', 'true');
+    loading.appendChild(dots);
+    return loading;
+  }
+
+  function createMermaidPendingPlaceholder(source, rawPre) {
+    const wrap = document.createElement('div');
+    wrap.className = 'mermaid-block';
+    wrap.dataset.mermaidPending = '1';
+    wrap.dataset.mermaidSource = source || '';
+    wrap._rawPre = rawPre || null;
+
+    const header = document.createElement('div');
+    header.className = 'mermaid-header';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'mermaid-title';
+    titleEl.textContent = 'mermaid';
+    titleEl.title = 'mermaid';
+    header.appendChild(titleEl);
+
+    const viewport = document.createElement('div');
+    viewport.className = 'mermaid-viewport';
+    viewport.appendChild(createMermaidLoadingEl());
+
+    wrap.appendChild(header);
+    wrap.appendChild(viewport);
+    return wrap;
+  }
+
+  function upgradeStreamingMermaidBlocks(el, raw, savedReady, savedPending) {
+    const targets = [];
+    el.querySelectorAll('pre').forEach((pre) => {
+      const codeEl = pre.querySelector('code');
+      if (!codeEl) return;
+      if (extractLangFromClassName(codeEl.className).toLowerCase() === 'mermaid') {
+        targets.push({ pre, codeEl });
+      }
+    });
+    if (targets.length === 0) return;
+
+    // 스트리밍 중 mermaid.min.js를 미리 로드해 펜스 닫힘 시점의 지연을 줄인다.
+    loadMermaid().catch(() => {});
+
+    const fences = scanMermaidFences(raw);
+    targets.forEach(({ pre, codeEl }, idx) => {
+      const rawSource = codeEl.textContent || '';
+      const fence = fences[idx];
+      if (fence && fence.closed) {
+        const list = savedReady?.get(rawSource);
+        const reused = list && list.length > 0 ? list.shift() : null;
+        pre.replaceWith(reused || createMermaidWidget(rawSource, { rawPre: pre.cloneNode(true) }));
+        return;
+      }
+      const pending = savedPending && savedPending.length > 0 ? savedPending.shift() : null;
+      if (pending) {
+        pending.dataset.mermaidSource = rawSource;
+        pending._rawPre = pre.cloneNode(true);
+        pre.replaceWith(pending);
+      } else {
+        pre.replaceWith(createMermaidPendingPlaceholder(rawSource, pre.cloneNode(true)));
+      }
     });
   }
 
@@ -5069,10 +5217,7 @@ I18N.ready.then(function() {
 
     const viewport = document.createElement('div');
     viewport.className = 'mermaid-viewport';
-    const loading = document.createElement('span');
-    loading.className = 'mermaid-loading';
-    loading.textContent = t('다이어그램 그리는 중…');
-    viewport.appendChild(loading);
+    viewport.appendChild(createMermaidLoadingEl());
 
     const errorEl = document.createElement('div');
     errorEl.className = 'mermaid-error hidden';
@@ -5148,6 +5293,12 @@ I18N.ready.then(function() {
   // 여기서 넣은 DOM이 계속 사라졌다 다시 생기게 된다 (copy_markdown_enhancement_plan.md §3).
   function enhanceCodeBlocks(container) {
     if (!container) return;
+    // 스트리밍 중단 등으로 미닫힘 상태로 남은 mermaid 플레이스홀더는 최종 렌더링을 1회 시도한다.
+    container.querySelectorAll('.mermaid-block[data-mermaid-pending="1"]').forEach((pendingEl) => {
+      const rawSource = pendingEl.dataset.mermaidSource || '';
+      const widget = createMermaidWidget(rawSource, { rawPre: pendingEl._rawPre || null });
+      pendingEl.replaceWith(widget);
+    });
     container.querySelectorAll('pre').forEach((pre) => {
       if (pre.dataset.enhanced === '1' || pre.closest('.mermaid-source')) return; // idempotent: 같은 <pre>에 중복 주입 방지
       const codeEl = pre.querySelector('code');

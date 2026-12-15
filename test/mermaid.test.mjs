@@ -807,3 +807,69 @@ test('createMermaidSvgSanitizer: DOMPurify 3.2.6에서 foreignObject 라벨 보�
   });
   assert.ok(!globalOut.includes('<div'), globalOut);
 });
+
+test('scanMermaidFences: 스트리밍 중 열림/닫힘 판별, 복수 블록, 중첩 코드 펜스 및 ~~~ 펜스 처리', () => {
+  const { scanMermaidFences } = panelUtils;
+
+  // 1. 아직 닫히지 않은 스트리밍 블록
+  assert.deepEqual(
+    scanMermaidFences('설명 중...\n```mermaid\nflowchart TD\n  A --> B'),
+    [{ closed: false, source: 'flowchart TD\n  A --> B' }]
+  );
+
+  // 2. 닫힌 블록 뒤에 후속 텍스트가 이어지는 경우
+  assert.deepEqual(
+    scanMermaidFences('```mermaid\nflowchart TD\n  A --> B\n```\n이후 설명이 스트리밍 중'),
+    [{ closed: true, source: 'flowchart TD\n  A --> B' }]
+  );
+
+  // 3. 복수 블록: 첫 번째는 닫히고 두 번째는 작성 중인 경우
+  assert.deepEqual(
+    scanMermaidFences([
+      '```mermaid',
+      'graph LR',
+      '  A --> B',
+      '```',
+      '중간 설명',
+      '```mermaid',
+      'sequenceDiagram',
+      '  U->>S: 요청',
+    ].join('\n')),
+    [
+      { closed: true, source: 'graph LR\n  A --> B' },
+      { closed: false, source: 'sequenceDiagram\n  U->>S: 요청' },
+    ]
+  );
+
+  // 4. 다른 코드 펜스(markdown/js 등) 내부의 ```mermaid 예시는 무시한다
+  assert.deepEqual(
+    scanMermaidFences([
+      '````markdown',
+      '```mermaid',
+      'graph TD',
+      '  Ignored --> Node',
+      '```',
+      '````',
+      '```mermaid',
+      'pie',
+      '  "A": 1',
+      '```',
+    ].join('\n')),
+    [{ closed: true, source: 'pie\n  "A": 1' }]
+  );
+
+  // 5. ~~~ 펜스 및 4개 백틱 펜스 지원
+  assert.deepEqual(
+    scanMermaidFences('~~~mermaid\nstateDiagram-v2\n  [*] --> Ready\n~~~\n````mermaid\ngraph TD\n  X --> Y\n````'),
+    [
+      { closed: true, source: 'stateDiagram-v2\n  [*] --> Ready' },
+      { closed: true, source: 'graph TD\n  X --> Y' },
+    ]
+  );
+
+  // 6. CommonMark: 백틱 펜스 info string에 백틱이 포함된 경우 무시한다
+  assert.deepEqual(
+    scanMermaidFences('```mermaid`invalid\nA --> B\n```'),
+    []
+  );
+});

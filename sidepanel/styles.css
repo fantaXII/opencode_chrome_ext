@@ -3257,6 +3257,24 @@ button, select, input, textarea {
 .mermaid-loading {
   font-size: 11.5px;
   color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+}
+
+.mermaid-loading-dots::after {
+  content: '';
+  display: inline-block;
+  width: 1.5em;
+  text-align: left;
+  animation: mermaid-dots 1.2s steps(4, end) infinite;
+}
+
+@keyframes mermaid-dots {
+  0%   { content: ''; }
+  25%  { content: '.'; }
+  50%  { content: '..'; }
+  75%  { content: '...'; }
+  100% { content: ''; }
 }
 
 .mermaid-error {
