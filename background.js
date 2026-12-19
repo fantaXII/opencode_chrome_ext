@@ -310,6 +310,67 @@ async function apiFor(port) {
   return portApiVersions.get(port) || 'v1';
 }
 
+// opencode 2.x는 뜬 직후 몇 초 동안 모델 카탈로그를 읽는 중이라 /api/model·/api/provider에 빈 목록을,
+// /api/command·/api/skill에 일부만 200으로 준다(2.6.4 실측: 시작 후 약 3초간 모델 0개, skill 2개 → 18개).
+// 오류가 아니라서 재시작 직후 읽은 사이드패널은 "모델 목록을 불러오지 못했습니다"로 남았다.
+// 그래서 /api/model이 채워질 때까지를 카탈로그 준비로 보고, 모델·명령 목록은 그 뒤에 읽는다.
+const V2_CATALOG_WAIT_MS = 15000;   // 이만큼 기다려도 비어 있으면 모델이 정말 없는 것으로 본다
+const V2_CATALOG_POLL_MS = 500;
+const v2CatalogReadyPorts = new Set(); // 카탈로그 준비를 확인한 포트
+const v2CatalogWaits = new Map();       // port -> 진행 중인 확인(Promise)
+
+/** 서버를 새로 띄우거나 재시작한 포트는 카탈로그를 다시 확인한다. */
+function resetV2Catalog(port) {
+  v2CatalogReadyPorts.delete(port);
+  v2CatalogWaits.delete(port);
+}
+
+/**
+ * v2 서버의 카탈로그가 준비될 때까지 기다린 뒤의 /api/model 응답(실패하면 null).
+ * 준비를 확인한 포트는 기다리지 않고 바로 읽는다. 겹친 호출은 진행 중인 확인에 합류한다.
+ */
+function waitForV2Catalog(port) {
+  if (v2CatalogReadyPorts.has(port)) return fetchV2ModelsOnce(port);
+  let wait = v2CatalogWaits.get(port);
+  if (!wait) {
+    wait = pollV2Catalog(port).finally(() => { if (v2CatalogWaits.get(port) === wait) v2CatalogWaits.delete(port); });
+    v2CatalogWaits.set(port, wait);
+  }
+  return wait;
+}
+
+async function pollV2Catalog(port) {
+  const deadline = Date.now() + V2_CATALOG_WAIT_MS;
+  let body = null;
+  for (let attempt = 1; ; attempt++) {
+    body = await fetchV2ModelsOnce(port);
+    if (v2List(body).length > 0) {
+      v2CatalogReadyPorts.add(port);
+      if (attempt > 1) debugLog('INFO', `waitForV2Catalog: model catalog ready on port ${port} after ${attempt} tries`);
+      return body;
+    }
+    if (Date.now() + V2_CATALOG_POLL_MS > deadline) break;
+    await new Promise((r) => setTimeout(r, V2_CATALOG_POLL_MS));
+  }
+  // 응답은 오는데 끝까지 비어 있으면 모델이 정말 없는 것이다 — 다음부터는 기다리지 않는다.
+  // 요청 자체가 실패했으면(null) 기억하지 않아 다음 호출이 다시 확인한다.
+  if (body) v2CatalogReadyPorts.add(port);
+  debugLog('WARN', `waitForV2Catalog: /api/model ${body ? 'still empty' : 'unreachable'} after ${V2_CATALOG_WAIT_MS}ms on port ${port}`);
+  return body;
+}
+
+/** GET /api/model 한 번. 실패하면 null. */
+async function fetchV2ModelsOnce(port) {
+  try {
+    const r = await ocFetch(`http://127.0.0.1:${port}/api/model`, { signal: AbortSignal.timeout(5000) });
+    if (r.ok) return await r.json();
+    debugLog('WARN', `REST /api/model failed - status=${r.status}`);
+  } catch (error) {
+    debugLog('WARN', `REST /api/model error - ${error.message}`);
+  }
+  return null;
+}
+
 // 같은 포트에 host를 계속 부르지 않도록 실패한 복구는 잠시 기억한다(범위 검사는 포트 10개를 매번 훑는다).
 const PASSWORD_RECOVER_RETRY_MS = 30000;
 const _passwordRecoverFailedAt = new Map();
@@ -756,6 +817,7 @@ async function ensureOpenCodeServer({ userInitiated = false } = {}) {
       console.log(`[ensureOpenCodeServer] Native Messaging 결과: startedPort=${startedPort}`);
 
       if (startedPort) {
+        resetV2Catalog(startedPort);
         port = await waitForServer(startedPort);
         if (port) {
           await rememberManagedServer(port);
@@ -878,6 +940,7 @@ function abortAllEventSources(reason) {
 // 재시작 직후 서버 상태를 다시 읽어 serverState/모델/cwd 캐시를 맞춘다.
 // dispose 후 첫 요청에서 Instance가 재생성되므로, 여기서 미리 워밍업하는 효과도 있다.
 async function resyncAfterRestart(port) {
+  resetV2Catalog(port);
   const health = await checkServerHealth(port);
   serverState.port = port;
   serverState.available = health.available;
@@ -2826,14 +2889,12 @@ async function getAvailableModels() {
 
   try {
     // v2: 모델 목록(/api/model)을 제공자(/api/provider)별로 묶어 1.x providers[] 모양으로 바꾼다.
+    // 서버가 막 떴으면 카탈로그가 찰 때까지 기다린다(waitForV2Catalog). 제공자 이름은 그 뒤에 읽어야 채워져 있다.
     if ((await apiFor(port)) === 'v2') {
-      const [mr, pr] = await Promise.all([
-        ocFetch(`http://127.0.0.1:${port}/api/model`, { signal: AbortSignal.timeout(5000) }),
-        ocFetch(`http://127.0.0.1:${port}/api/provider`, { signal: AbortSignal.timeout(5000) }).catch(() => null)
-      ]);
-      if (mr.ok) return v2ModelsToProviders(await mr.json(), pr?.ok ? await pr.json().catch(() => null) : null);
-      debugLog('WARN', `REST /api/model failed - status=${mr.status}`);
-      return [];
+      const models = await waitForV2Catalog(port);
+      if (!models) return [];
+      const pr = await ocFetch(`http://127.0.0.1:${port}/api/provider`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+      return v2ModelsToProviders(models, pr?.ok ? await pr.json().catch(() => null) : null);
     }
     const response = await ocFetch(`http://127.0.0.1:${port}/config/providers`);
     if (response.ok) {
@@ -3604,6 +3665,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const cmdHeaders = await sessionDirectoryHeaders(message.sessionId, cmdPort);
           // v2는 skill이 명령 목록과 따로 있다(/api/skill) — 1.x처럼 한 목록으로 합친다.
           if ((await apiFor(cmdPort)) === 'v2') {
+            await waitForV2Catalog(cmdPort); // 서버가 막 떴으면 skill이 일부만 나온다
             const get = (path) => ocFetch(`http://127.0.0.1:${cmdPort}${path}`, { headers: cmdHeaders, signal: AbortSignal.timeout(5000) })
               .then((r) => (r.ok ? r.json() : null)).catch(() => null);
             const [cmds, skills] = await Promise.all([get('/api/command'), get('/api/skill')]);

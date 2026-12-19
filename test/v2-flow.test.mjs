@@ -481,3 +481,77 @@ test('HUD: get-hud-status가 context/usage·usage/limits(5h/주간/월간/예산
   assert.equal(hudDegraded.limits, null);
   assert.equal(hudDegraded.context.measured, 7146);
 });
+
+// 2.6.4 실측: 서버가 뜬 뒤 약 3초간 /api/model·/api/provider는 빈 목록, /api/skill은 일부만 200으로 준다.
+// 하드 재시작 직후 사이드패널이 이 빈 목록을 받아 "모델 목록을 불러오지 못했습니다"로 남았다.
+const CATALOG_CONSTANTS = { V2_CATALOG_POLL_MS: 20, V2_CATALOG_WAIT_MS: 2000 };
+const CATALOG_MODELS = [{ id: 'glm-5.3-flash', providerID: 'zai-coding-plan', name: 'GLM-5.3-Flash', type: 'chat' }];
+const CATALOG_PROVIDERS = [{ id: 'zai-coding-plan', name: 'Z.AI Coding Plan' }];
+
+test('카탈로그: 서버가 막 떠서 모델 목록이 비어 있으면 찰 때까지 기다려 돌려주고, 명령도 skill이 다 찬 뒤 읽는다', async (t) => {
+  const { srv, bg, sid, done } = await setup({
+    constants: CATALOG_CONSTANTS,
+    before: (s) => {
+      s.state.models = CATALOG_MODELS;
+      s.state.providers = CATALOG_PROVIDERS;
+      s.state.commands = [{ name: 'init', description: 'Init project' }];
+      s.state.skills = [{ id: 'sk_pdf', name: 'pdf', description: 'PDF skill', path: '/s', content: '' }];
+      s.state.catalogWarmUntil = Date.now() + 300;
+    }
+  });
+  t.after(done);
+  const { models } = await bg.send({ action: 'get-models' });
+  assert.deepEqual(models.map((p) => [p.id, p.name, Object.keys(p.models)]), [['zai-coding-plan', 'Z.AI Coding Plan', ['glm-5.3-flash']]]);
+  assert.ok(srv.state.modelRequests > 1, '빈 목록을 받으면 다시 묻는다');
+  assert.ok(bg.logs().some((l) => /waitForV2Catalog: model catalog ready/.test(l)));
+
+  const cmds = await bg.send({ action: 'get-commands', sessionId: sid });
+  assert.deepEqual(cmds.commands.map((c) => c.name), ['init', 'pdf']);
+
+  // 준비를 확인한 뒤에는 기다리지 않고 매번 새로 읽는다(모델이 바뀌면 반영된다).
+  srv.state.models = [...CATALOG_MODELS, { id: 'glm-5.4', providerID: 'zai-coding-plan', name: 'GLM-5.4', type: 'chat' }];
+  const before = srv.state.modelRequests;
+  const again = await bg.send({ action: 'get-models' });
+  assert.deepEqual(Object.keys(again.models[0].models), ['glm-5.3-flash', 'glm-5.4']);
+  assert.equal(srv.state.modelRequests, before + 1);
+});
+
+test('카탈로그: 하드 재시작한 서버도 모델 목록이 찰 때까지 기다린다(재시작 직후 "모델 목록을 불러오지 못했습니다" 재현)', async (t) => {
+  const srv = await startMockOpencodeV2({ password: PW });
+  srv.state.models = CATALOG_MODELS;
+  srv.state.providers = CATALOG_PROVIDERS;
+  const bg = await loadBackground({
+    port: srv.port,
+    constants: CATALOG_CONSTANTS,
+    local: { managedServerPort: srv.port, workingDirectory: '/work', selectedModel: { providerID: 'zai-coding-plan', modelID: 'glm-5.3-flash' } },
+    nativeMessage: (msg) => {
+      if (msg.action === 'server-info') return { status: 'success', managed: true, password: PW };
+      if (msg.action === 'restart') {
+        srv.state.catalogWarmUntil = Date.now() + 300; // 새 프로세스가 카탈로그를 읽는 중
+        return { status: 'success', port: srv.port, isWSL: true, password: PW };
+      }
+      return { status: 'success' };
+    }
+  });
+  t.after(async () => { bg.cleanup(); await srv.close(); });
+  assert.equal((await bg.send({ action: 'init-server' })).apiVersion, 'v2');
+  assert.equal((await bg.send({ action: 'get-models' })).models.length, 1, '재시작 전 목록');
+
+  const restarted = await bg.send({ action: 'restart-server' });
+  assert.equal(restarted.success, true, JSON.stringify(restarted));
+  // 사이드패널 refreshServerCatalogs처럼 재시작 직후 바로 읽는다.
+  const { models } = await bg.send({ action: 'get-models' });
+  assert.deepEqual(models.map((p) => Object.keys(p.models)), [['glm-5.3-flash']]);
+});
+
+test('카탈로그: 모델이 정말 없으면 제한 시간 뒤 빈 목록을 돌려주고, 다음부터는 기다리지 않는다', async (t) => {
+  const { srv, bg, done } = await setup({ constants: { V2_CATALOG_POLL_MS: 20, V2_CATALOG_WAIT_MS: 200 } });
+  t.after(done);
+  const started = Date.now();
+  assert.deepEqual((await bg.send({ action: 'get-models' })).models, []);
+  assert.ok(Date.now() - started >= 150, '제한 시간까지 다시 묻는다');
+  assert.ok(bg.logs().some((l) => /waitForV2Catalog: \/api\/model still empty/.test(l)));
+  const before = srv.state.modelRequests;
+  assert.deepEqual((await bg.send({ action: 'get-models' })).models, []);
+  assert.equal(srv.state.modelRequests, before + 1);
+});

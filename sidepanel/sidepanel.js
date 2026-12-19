@@ -2068,13 +2068,28 @@ I18N.ready.then(function() {
     modelSelect.setAttribute('aria-expanded', 'false');
   }
 
-  function openModelDropdown() {
+  // 목록이 비어 있으면 한 번 다시 읽는다. 서버(특히 2.x)가 막 떴을 때 읽어 비어 있었을 수 있다.
+  let modelReloadPromise = null;
+  function reloadModelsIfEmpty() {
+    if (availableModels.length) return Promise.resolve();
+    if (!modelReloadPromise) modelReloadPromise = loadModels().finally(() => { modelReloadPromise = null; });
+    return modelReloadPromise;
+  }
+
+  function openModelDropdown({ retried = false } = {}) {
     modelDropdown.innerHTML = '';
     if (!availableModels.length) {
       const empty = document.createElement('div');
       empty.className = 'model-empty';
-      empty.textContent = t('모델 목록을 불러오지 못했습니다. 서버 연결 상태를 확인하세요.');
+      empty.textContent = retried
+        ? t('모델 목록을 불러오지 못했습니다. 서버 연결 상태를 확인하세요.')
+        : t('모델 목록을 불러오는 중…');
       modelDropdown.appendChild(empty);
+      if (!retried) {
+        reloadModelsIfEmpty().then(() => {
+          if (!modelDropdown.classList.contains('hidden')) openModelDropdown({ retried: true });
+        });
+      }
     } else {
       modelDropdown.appendChild(buildModelList(async (providerId, modelId) => {
         closeModelDropdown();
@@ -2369,8 +2384,9 @@ I18N.ready.then(function() {
     scrollToBottom({ force: true });
   }
 
-  function showModelPicker() {
+  async function showModelPicker() {
     removeTypingIndicator();
+    await reloadModelsIfEmpty();
     if (!availableModels.length) {
       addBotMessage(t('모델 목록을 불러오지 못했습니다. 서버 연결 상태를 확인하세요.'));
       return;
