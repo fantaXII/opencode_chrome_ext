@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.2](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.29.1...v2.29.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* opencode 2.x 서버 시작·재시작 직후 모델 목록이 비는 문제 수정 ([2ee10e1](https://github.com/fantaXII/opencode_chrome_ext/commit/2ee10e11b2672026ba7f85638489b1c43836a806))
+
 ## [2.29.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.29.0...v2.29.1) (2026-12-15)
 
 
