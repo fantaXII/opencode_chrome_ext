@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.30.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.29.2...v2.30.0) (2026-12-28)
+
+
+### Features
+
+* 빠른 실행 [📊 시각화] 버튼 — 슬라이드·SVG/PNG 저장·자동 보정·다시 그리기 ([78d0419](https://github.com/fantaXII/opencode_chrome_ext/commit/78d0419ec559007ec7528181bbd0510315443b2d))
+
 ## [2.29.2](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.29.1...v2.29.2) (2026-12-19)
 
 
