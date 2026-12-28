@@ -5253,14 +5253,49 @@ quadrantChart
   const mermaidZoomInBtn = document.getElementById('mermaid-zoom-in');
   const mermaidModalCopyBtn = document.getElementById('mermaid-modal-copy');
   const mermaidModalCloseBtn = document.getElementById('mermaid-modal-close');
+  // 배율은 viewBox 원래 크기(=100%) 기준이다. 본문 위젯의 SVG는 width:100% + max-width:원래 크기라 모달 안에서는
+  // 내용 폭이 없는 캔버스에 맞춰 줄어들었으므로, 모달에서는 width/height를 px로 직접 정한다.
+  const MERMAID_ZOOM_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+  const MERMAID_FIT_MAX = 2; // 열 때 작은 그림을 창에 맞춰 키우는 한도(두 노드짜리가 화면을 채우지 않게)
   let mermaidModalZoom = 1;
   let mermaidModalSource = '';
   let mermaidModalBg = '#ffffff';
+  let mermaidModalSize = null; // {w, h}: viewBox 크기
+
+  function mermaidModalSvgSize(svg) {
+    const [, , w, h] = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (w > 0 && h > 0) return { w, h };
+    const r = svg.getBoundingClientRect();
+    return { w: r.width || 300, h: r.height || 150 };
+  }
 
   function applyMermaidModalZoom() {
-    if (!mermaidModalCanvas) return;
-    mermaidModalCanvas.style.transform = `scale(${mermaidModalZoom})`;
+    const svg = mermaidModalCanvas?.querySelector('svg');
+    if (!svg || !mermaidModalSize) return;
+    svg.style.maxWidth = 'none';
+    svg.setAttribute('width', String(mermaidModalSize.w * mermaidModalZoom));
+    svg.setAttribute('height', String(mermaidModalSize.h * mermaidModalZoom));
     if (mermaidZoomResetBtn) mermaidZoomResetBtn.textContent = `${Math.round(mermaidModalZoom * 100)}%`;
+  }
+
+  // 창에 맞춤: 가로·세로가 모두 들어가는 배율. 큰 그림은 100%보다 작아질 수 있고(맞춤 버튼), 열 때는 100% 아래로 줄이지 않는다.
+  function mermaidModalFitZoom() {
+    const vp = document.getElementById('mermaid-modal-viewport');
+    if (!vp || !mermaidModalSize) return 1;
+    const cs = getComputedStyle(vp);
+    const availW = vp.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const availH = vp.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    const fit = Math.min(availW / mermaidModalSize.w, availH / mermaidModalSize.h);
+    return Number.isFinite(fit) && fit > 0 ? fit : 1;
+  }
+
+  function stepMermaidModalZoom(dir) {
+    const z = mermaidModalZoom;
+    const eps = 1e-6;
+    const next = dir > 0
+      ? MERMAID_ZOOM_STEPS.find((s) => s > z + eps)
+      : [...MERMAID_ZOOM_STEPS].reverse().find((s) => s < z - eps);
+    if (next) { mermaidModalZoom = next; applyMermaidModalZoom(); }
   }
 
   function openMermaidModal(svgHtml, source, title, background) {
@@ -5269,9 +5304,12 @@ quadrantChart
     mermaidModalSource = source || '';
     mermaidModalTitle.textContent = title || 'mermaid';
     mermaidModalCanvas.innerHTML = sanitizeMermaidSvg(svgHtml);
-    mermaidModalZoom = 1;
+    const svg = mermaidModalCanvas.querySelector('svg');
+    mermaidModalSize = svg ? mermaidModalSvgSize(svg) : null;
+    mermaidModal.classList.remove('hidden'); // 보이는 상태여야 창 크기를 잴 수 있다
+    mermaidModalZoom = Math.min(MERMAID_FIT_MAX, Math.max(1, mermaidModalFitZoom()));
     applyMermaidModalZoom();
-    mermaidModal.classList.remove('hidden');
+    document.getElementById('mermaid-modal-viewport')?.scrollTo(0, 0);
   }
 
   function closeMermaidModal() {
@@ -5280,16 +5318,14 @@ quadrantChart
     if (mermaidModalCanvas) mermaidModalCanvas.textContent = '';
   }
 
-  mermaidZoomOutBtn?.addEventListener('click', () => {
-    mermaidModalZoom = Math.max(0.5, Number((mermaidModalZoom - 0.25).toFixed(2)));
-    applyMermaidModalZoom();
-  });
-  mermaidZoomInBtn?.addEventListener('click', () => {
-    mermaidModalZoom = Math.min(3, Number((mermaidModalZoom + 0.25).toFixed(2)));
-    applyMermaidModalZoom();
-  });
+  mermaidZoomOutBtn?.addEventListener('click', () => stepMermaidModalZoom(-1));
+  mermaidZoomInBtn?.addEventListener('click', () => stepMermaidModalZoom(1));
   mermaidZoomResetBtn?.addEventListener('click', () => {
     mermaidModalZoom = 1;
+    applyMermaidModalZoom();
+  });
+  document.getElementById('mermaid-zoom-fit')?.addEventListener('click', () => {
+    mermaidModalZoom = Number(mermaidModalFitZoom().toFixed(3));
     applyMermaidModalZoom();
   });
   document.getElementById('mermaid-modal-svg')?.addEventListener('click', () => {

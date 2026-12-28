@@ -3351,15 +3351,18 @@ button, select, input, textarea {
   padding: 16px;
   display: flex;
   align-items: flex-start;
-  justify-content: center;
 }
 
+/* 확대는 SVG의 width/height(px)를 바꿔 스크롤 영역이 함께 커진다(transform은 스크롤 영역을 바꾸지 못한다).
+   justify-content:center 대신 auto 마진으로 가운데에 둔다: 넘칠 때 왼쪽이 잘려 스크롤로 닿지 못하는 일이 없다. */
 .mermaid-modal-canvas {
-  transform-origin: top center;
+  flex: none;
+  margin: 0 auto;
 }
 
 .mermaid-modal-canvas svg {
   display: block;
+  max-width: none;
 }
 
 /* ============================================

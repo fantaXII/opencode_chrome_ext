@@ -449,6 +449,8 @@
     '다이어그램을 그릴 수 없어 원본 코드를 표시합니다': 'Could not render diagram; showing source code.',
     '축소': 'Zoom out',
     '원래 크기': 'Reset zoom',
+    '맞춤': 'Fit',
+    '창에 맞춤': 'Fit to window',
     '닫기': 'Close'
   };
 
