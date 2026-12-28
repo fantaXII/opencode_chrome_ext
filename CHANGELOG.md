@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.30.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.30.0...v2.30.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* Mermaid 확대 창에서 그림이 작아지고 확대해도 스크롤로 닿지 않던 문제 수정 ([eace59a](https://github.com/fantaXII/opencode_chrome_ext/commit/eace59a229d7778728aae533a24e4b5953bfcf2d))
+* 조용한 구간 확인이 마지막 청크보다 먼저 idle을 보면 응답 끝이 잘리던 문제 수정 ([10b28ca](https://github.com/fantaXII/opencode_chrome_ext/commit/10b28ca49b21b4114b8fa2b7983079d14863d445))
+
 # [2.30.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.29.2...v2.30.0) (2026-12-28)
 
 
