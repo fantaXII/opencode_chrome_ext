@@ -1339,10 +1339,165 @@ I18N.ready.then(function() {
   // 목록·검증은 background(lib/quick-actions.mjs)가 맡는다. 버튼은 맨 윗줄(page-bar) 하나에만 두고
   // 항상 지금 탭의 페이지 기준으로 다시 계산한다(대화 속에 두면 스크롤로 사라지고, 예전 페이지 기준이 된다).
   // 기본 버튼의 문구·프롬프트는 UI 언어에 맞춰 여기서 붙인다(저장하지 않는다).
+  // 시각화 지시문은 길어 i18n 키로 두지 않고 UI 언어로 고른다. 수정 요청 지시문은 viz-parse.js에 있다.
+  // 모델 실측·근거: docs/visualize_quick_action_design.md §9
+  const VISUALIZE_PROMPT = {
+    ko: `이 페이지의 내용을 시각화해 주세요. 도구는 쓰지 말고 바로 답하세요.
+
+## 1. 형식 고르기 (내용의 성격으로 정합니다)
+- 절차·단계·분기·판단 흐름 → flowchart
+- 시스템 구성요소와 연결·데이터 흐름 → flowchart (subgraph로 묶기)
+- 주고받는 호출·메시지 순서 → sequenceDiagram
+- 개념·주제의 계층 정리 → mindmap
+- 시간 순서·연혁 → timeline
+- 수치 추이·항목별 비교 → xychart-beta, 전체 대비 비율 → pie
+- 두 기준으로 항목 평가 → quadrantChart
+- 위 중 하나로 담기 어렵거나, 내용이 길어 다룰 관점이 3개 이상이면 → 슬라이드
+
+## 2. 출력 형식
+- 다이어그램: 한두 문장 설명 뒤에 \`\`\`mermaid 코드 블록 하나.
+- 슬라이드: 맨 앞 줄에 <!-- slides -->, 맨 뒤 줄에 <!-- /slides -->를 쓰고(코드 블록으로 감싸지 않습니다), 그 사이에서 슬라이드를 --- 줄로 나눕니다(3~8장). 각 슬라이드는 "# 제목" 한 줄로 시작하고(제목 줄이 슬라이드의 시작입니다) 불릿 3~5개 또는 \`\`\`mermaid 블록 하나를 담습니다. 마지막 슬라이드는 요약입니다.
+- 위 외의 형식(HTML, SVG, 이미지)은 쓰지 않습니다.
+
+## 3. Mermaid 문법 — 이 규칙대로만 쓰세요 (어기면 그려지지 않습니다)
+- 사용 가능: flowchart, sequenceDiagram, mindmap, timeline, xychart-beta, quadrantChart, pie. 그 외 종류(architecture, block, C4 등)는 쓰지 않습니다.
+- flowchart 노드·간선 라벨, xychart 축 항목, pie 항목 이름은 큰따옴표로 감쌉니다. 글자 안에 큰따옴표·꺾쇠를 넣지 않습니다. 역슬래시(\\) 문자는 어디에도 쓰지 않습니다(따옴표 앞에도, 줄바꿈에도). A["글자"]처럼 그대로 씁니다.
+- mindmap·timeline·quadrantChart의 글자는 따옴표 없이 쓰고, 그 안에 : ( ) [ ] 를 넣지 않습니다.
+- sequenceDiagram의 참여자 이름은 따옴표 없이 씁니다(따옴표가 화면에 그대로 보입니다).
+- 줄바꿈이 필요하면 <br/>만 쓰되, flowchart·sequenceDiagram·mindmap에서만 씁니다. 그 밖의 종류(timeline·xychart-beta·pie·quadrantChart)에서는 제목과 항목에도 <br/>를 쓰지 않습니다(글자 그대로 보이거나 그려지지 않습니다).
+- 노드 글자는 짧게(20자 안팎) 쓰고, 한 블록에 다이어그램 하나, 노드는 15개 안팎으로 줄입니다.
+- 글자 안에 따옴표를 또 넣어야 하면 따옴표 없이 풀어 씁니다.
+- 아래는 각 종류의 최소 예시입니다. 모양을 그대로 따르세요.
+
+flowchart TD
+    A["시작"] --> B{"조건"}
+    B -->|"예"| C["처리"]
+    B -->|"아니오"| D["다른 처리"]
+    subgraph S1["묶음 이름"]
+        C --> E["끝"]
+    end
+
+sequenceDiagram
+    participant U as 사용자
+    participant S as 서버
+    U->>S: 요청
+    S-->>U: 응답
+
+mindmap
+  root((주제))
+    가지 A
+      세부 1
+    가지 B
+
+timeline
+    title 제목
+    2020 : 사건 하나
+    2021 : 사건 둘 : 사건 셋
+
+xychart-beta
+    title "제목"
+    x-axis ["1분기", "2분기", "3분기"]
+    y-axis "단위" 0 --> 100
+    bar [30, 50, 70]
+
+pie title 제목
+    "항목 A" : 60
+    "항목 B" : 40
+
+quadrantChart
+    title 제목
+    x-axis 낮음 --> 높음
+    y-axis 낮음 --> 높음
+    quadrant-1 큰 영역
+    quadrant-2 영역 2
+    quadrant-3 영역 3
+    quadrant-4 영역 4
+    항목 A: [0.3, 0.6]
+
+## 4. 내용 규칙
+- 페이지에 없는 내용을 지어내지 않습니다. 페이지와 같은 언어로 씁니다.`,
+    en: `Visualize the content of this page. Do not use any tools; answer directly.
+
+## 1. Choose the form (by the nature of the content)
+- Procedure, steps, branches, decisions → flowchart
+- System components, connections, data flow → flowchart (group with subgraph)
+- Order of calls or messages between parties → sequenceDiagram
+- Hierarchy of concepts or topics → mindmap
+- Chronology or history → timeline
+- Numeric trends or comparison of items → xychart-beta; shares of a whole → pie
+- Rating items on two criteria → quadrantChart
+- Hard to fit in one of the above, or long content with 3 or more viewpoints → slides
+
+## 2. Output format
+- Diagram: one or two sentences, then exactly one \`\`\`mermaid code block.
+- Slides: put <!-- slides --> on the first line and <!-- /slides --> on the last line (do not wrap them in a code block). Separate slides with --- lines (3 to 8 slides). Each slide starts with one "# Title" line (the title line is the start of the slide) and holds 3 to 5 bullets or one \`\`\`mermaid block. The last slide is a summary.
+- Do not use any other format (HTML, SVG, images).
+
+## 3. Mermaid syntax — follow these rules exactly, otherwise nothing is drawn
+- Allowed: flowchart, sequenceDiagram, mindmap, timeline, xychart-beta, quadrantChart, pie. Do not use any other type (architecture, block, C4 and so on).
+- Wrap flowchart node and edge labels, xychart axis items and pie item names in double quotes. No double quotes or angle brackets inside the text. Never write a backslash (\\) anywhere, neither before quotes nor for line breaks. Write A["text"] exactly like that.
+- In mindmap, timeline and quadrantChart write text without quotes, and do not put : ( ) [ ] inside it.
+- Write sequenceDiagram participant names without quotes (quotes are shown literally).
+- Use only <br/> for a line break, and only in flowchart, sequenceDiagram and mindmap. Do not use <br/> anywhere in other types (timeline, xychart-beta, pie, quadrantChart), titles included: it is shown literally or nothing is drawn.
+- Keep labels short (about 20 characters), one diagram per block, about 15 nodes.
+- If text would need quotes inside quotes, rephrase it without them.
+- Minimal examples of each type follow. Copy their shape exactly.
+
+flowchart TD
+    A["Start"] --> B{"Condition"}
+    B -->|"yes"| C["Process"]
+    B -->|"no"| D["Other"]
+    subgraph S1["Group name"]
+        C --> E["End"]
+    end
+
+sequenceDiagram
+    participant U as User
+    participant S as Server
+    U->>S: request
+    S-->>U: response
+
+mindmap
+  root((Topic))
+    Branch A
+      Detail 1
+    Branch B
+
+timeline
+    title Title
+    2020 : first event
+    2021 : second event : third event
+
+xychart-beta
+    title "Title"
+    x-axis ["Q1", "Q2", "Q3"]
+    y-axis "unit" 0 --> 100
+    bar [30, 50, 70]
+
+pie title Title
+    "Item A" : 60
+    "Item B" : 40
+
+quadrantChart
+    title Title
+    x-axis Low --> High
+    y-axis Low --> High
+    quadrant-1 Area 1
+    quadrant-2 Area 2
+    quadrant-3 Area 3
+    quadrant-4 Area 4
+    Item A: [0.3, 0.6]
+
+## 4. Content rules
+- Do not invent anything that is not on the page. Write in the same language as the page.`,
+  };
+  const TITLE_PROMPT_CHARS = 120;
+
   const BUILTIN_QUICK_ACTIONS = {
     summary: { label: '📄 요약', prompt: '이 페이지의 내용을 요약해 주세요.' },
     keypoints: { label: '💡 핵심 3줄', prompt: '이 페이지의 핵심을 3줄로 정리해 주세요.' },
-    translate: { label: '🌐 번역', prompt: '이 페이지의 본문을 한국어로 번역해 주세요.' }
+    translate: { label: '🌐 번역', prompt: '이 페이지의 본문을 한국어로 번역해 주세요.' },
+    visualize: { label: '📊 시각화', tooltip: '현재 페이지를 다이어그램이나 슬라이드로 시각화합니다.', prompt: VISUALIZE_PROMPT }
   };
 
   function pageHostOf(url) {
@@ -1377,9 +1532,13 @@ I18N.ready.then(function() {
   function quickActionView(action) {
     if (action.builtin) {
       const def = BUILTIN_QUICK_ACTIONS[action.id];
-      return def ? { label: t(def.label), prompt: t(def.prompt), readPage: true } : null;
+      if (!def) return null;
+      const prompt = typeof def.prompt === 'string' ? t(def.prompt) : def.prompt[I18N.getLang()];
+      return { label: t(def.label), prompt, tooltip: def.tooltip ? t(def.tooltip) : prompt, readPage: true };
     }
-    return { label: action.label, prompt: action.prompt, readPage: action.readPage !== false };
+    const chars = [...action.prompt];
+    const tooltip = chars.length > TITLE_PROMPT_CHARS ? `${chars.slice(0, TITLE_PROMPT_CHARS).join('')}…` : action.prompt;
+    return { label: action.label, prompt: action.prompt, tooltip, readPage: action.readPage !== false };
   }
 
   // ---- 맨 윗줄: 현재 페이지 + 빠른 실행 ----
@@ -1503,7 +1662,7 @@ I18N.ready.then(function() {
       btn.type = 'button';
       btn.className = 'quick-action-btn';
       btn.textContent = view.label;
-      btn.title = `${view.prompt}\n\n${t('우클릭: 편집·이동·숨기기')}`;
+      btn.title = `${view.tooltip}\n\n${t('우클릭: 편집·이동·숨기기')}`;
       btn.addEventListener('click', () => runQuickAction(view, url));
       btn.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -1558,18 +1717,19 @@ I18N.ready.then(function() {
   }
 
   /** 입력창을 건드리지 않고(작성 중인 내용·첨부 유지) 정해진 프롬프트를 보낸다. 응답 중이면 대기 메시지로 보낸다. */
-  async function sendPresetPrompt(text, { readPage = false } = {}) {
-    if (!canSendPreset()) return;
+  async function sendPresetPrompt(text, { readPage = false, skipPageContext = false } = {}) {
+    if (!canSendPreset()) return false;
     if (isLoading) {
-      const entry = { el: addUserMessage(text), payload: text, state: 'sending', readPage };
+      const entry = { el: addUserMessage(text), payload: text, state: 'sending', readPage, skipPageContext };
       pendingQueue.push(entry);
       setQueueBadge(entry, 'queued');
       renderProgress();
       await submitQueued(entry);
-      return;
+      return true;
     }
     const el = addUserMessage(text);
-    await startPrompt(text, { readPage, userEl: el });
+    await startPrompt(text, { readPage, skipPageContext, userEl: el });
+    return true;
   }
 
   // 사용자 말풍선 아래에 "페이지 본문 포함" 등 브라우저 읽기 결과를 표시한다.
@@ -2630,7 +2790,7 @@ I18N.ready.then(function() {
     return { payload: attachmentBlock + message, attachments };
   }
 
-  async function startPrompt(payload, { readPage = false, userEl = null } = {}) {
+  async function startPrompt(payload, { readPage = false, skipPageContext = false, userEl = null } = {}) {
     setLoadingState(true);
     addTypingIndicator();
     pageReadOffer = null;
@@ -2638,7 +2798,8 @@ I18N.ready.then(function() {
       const res = await sendMessageToBackground('send-message', {
         sessionId: currentSessionId,
         message: payload,
-        ...(readPage && { readPage: true })
+        ...(readPage && { readPage: true }),
+        ...(skipPageContext && { skipPageContext: true })
       });
       notePromptPage(res.pageRead);
       setPageReadBadge(userEl, res.pageRead);
@@ -2699,7 +2860,8 @@ I18N.ready.then(function() {
       const res = await sendMessageToBackground('queue-message', {
         sessionId: currentSessionId,
         message: entry.payload,
-        ...(entry.readPage && { readPage: true })
+        ...(entry.readPage && { readPage: true }),
+        ...(entry.skipPageContext && { skipPageContext: true })
       });
       if (!pendingQueue.includes(entry)) return; // 그 사이 응답이 중단·완료돼 정리됨
       entry.state = res.queued ? 'queued' : 'local';
@@ -2728,7 +2890,7 @@ I18N.ready.then(function() {
     setQueueBadge(first, null);
     // 응답 말풍선(typing indicator)이 보낸 메시지 바로 아래에, 나머지 대기 메시지는 그 뒤에 오도록 옮긴다
     messagesContainer.appendChild(first.el);
-    const started = startPrompt(first.payload, { readPage: first.readPage === true, userEl: first.el }); // typing indicator를 동기적으로 먼저 붙인다
+    const started = startPrompt(first.payload, { readPage: first.readPage === true, skipPageContext: first.skipPageContext === true, userEl: first.el }); // typing indicator를 동기적으로 먼저 붙인다
     for (const q of rest) messagesContainer.appendChild(q.el);
     if (!(await started)) return;
     for (const q of rest) await submitQueued(q);
@@ -2752,7 +2914,7 @@ I18N.ready.then(function() {
       if (activeBlocks) {
         finalizeRunning(activeBlocks, 'interrupted');
         renderBlocks(activeBlocks, activeBlocksContainer);
-        enhanceCodeBlocks(activeBlocksContainer);
+        finalizeMessageContent(activeBlocksContainer);
         activeBlocks = null;
         activeBlocksContainer = null;
       }
@@ -2778,8 +2940,9 @@ I18N.ready.then(function() {
     messageDiv.className = 'message user-message';
     messageDiv.innerHTML = `
       <div class="message-avatar">👤</div>
-      <div class="message-content">${escapeHtml(content)}</div>
+      <div class="message-content"><div class="user-text">${escapeHtml(content)}</div></div>
     `;
+    if (VizParse.shouldCollapse(content)) collapseUserText(messageDiv.querySelector('.user-text'));
     messageDiv.dataset.prompt = content; // ↑/↓ 입력 기록(현재 세션 화면의 사용자 입력)
     collapsePageBar(); // 대화가 시작되면(보냄·기록 다시 그림) 맨 윗줄을 한 줄로 접는다
     if (attachments.length > 0) {
@@ -2800,6 +2963,22 @@ I18N.ready.then(function() {
     return messageDiv;
   }
 
+  // 긴 입력(빠른 실행 지시문 등)은 앞 몇 줄만 보이고 [더 보기]로 편다. 첨부·배지는 접지 않는다.
+  function collapseUserText(textEl) {
+    textEl.classList.add('collapsed');
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'user-text-toggle';
+    toggle.textContent = t('더 보기');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.addEventListener('click', () => {
+      const expanded = !textEl.classList.toggle('collapsed');
+      toggle.textContent = expanded ? t('접기') : t('더 보기');
+      toggle.setAttribute('aria-expanded', String(expanded));
+    });
+    textEl.after(toggle);
+  }
+
   function addBotMessage(content, { diagrams = [] } = {}) {
     removeTypingIndicator();
 
@@ -2816,12 +2995,14 @@ I18N.ready.then(function() {
     }
     for (const d of diagrams) {
       if (!d?.source) continue;
-      contentDiv.appendChild(createMermaidWidget(d.source, { title: d.title || d.tool || '' }));
+      const widget = createMermaidWidget(d.source, { title: d.title || d.tool || '' });
+      widget.dataset.toolDiagram = '1';
+      contentDiv.appendChild(widget);
     }
     messageDiv.appendChild(avatar);
     messageDiv.appendChild(contentDiv);
     messagesContainer.appendChild(messageDiv);
-    enhanceCodeBlocks(contentDiv);
+    finalizeMessageContent(contentDiv);
     scrollToBottom();
   }
 
@@ -3981,6 +4162,7 @@ I18N.ready.then(function() {
 
   // 대화를 비우고 새로 그릴 때. 남아 있던 "멈춤" 상태가 새 대화의 자동 스크롤을 막지 않게 한다.
   function resetScrollFollow() {
+    VizUI.closeSlides(); // 대화를 비우면 열어 둔 슬라이드 크게 보기도 닫는다
     lastScrollTop = 0;
     setFollowBottom(true);
   }
@@ -4322,6 +4504,7 @@ I18N.ready.then(function() {
     if (activeBlocks) {
       finalizeRunning(activeBlocks, 'cancelled');
       renderBlocks(activeBlocks, activeBlocksContainer);
+      restorePendingMermaidFences(activeBlocksContainer);
       activeBlocks = null;
       activeBlocksContainer = null;
     }
@@ -4420,7 +4603,7 @@ I18N.ready.then(function() {
     blockRenderScheduler.flush();
     if (activeBlocks && activeBlocksContainer && document.body.contains(activeBlocksContainer)) {
       renderBlocks(activeBlocks, activeBlocksContainer);
-      enhanceCodeBlocks(activeBlocksContainer);
+      finalizeMessageContent(activeBlocksContainer);
       earlierSegments.push({ blocks: activeBlocks, container: activeBlocksContainer });
     }
     activeBlocks = null;
@@ -4812,6 +4995,7 @@ I18N.ready.then(function() {
         savedReady.set(key, list);
       });
       el.dataset.raw = block.raw;
+      delete el.dataset.finalized; // 다시 그렸으므로 슬라이드 분할도 다시 해야 한다
       el.innerHTML = renderMarkdown(block.raw);
       upgradeStreamingMermaidBlocks(el, block.raw, savedReady, savedPending);
       return;
@@ -4973,6 +5157,9 @@ I18N.ready.then(function() {
       theme,
       htmlLabels: true,
       flowchart: { useMaxWidth: true },
+      // 다이어그램 코드의 init 디렉티브·frontmatter가 바꿀 수 없는 키. 앞 6개는 mermaid 기본값이다.
+      // themeCSS의 선택자는 #id 아래로 묶이지만 @keyframes는 전역이라 패널의 애니메이션을 덮는다(11.17.2 실측).
+      secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges', 'themeCSS'],
     });
   }
 
@@ -4990,14 +5177,25 @@ I18N.ready.then(function() {
     }
 
     const id = `mmd_${++mermaidRenderSeq}`;
-    const entry = { status: 'pending', svg: '', promise: null };
+    const entry = { status: 'pending', svg: '', promise: null, theme: getMermaidTheme() };
     setMermaidCache(key, entry);
 
     entry.promise = (async () => {
       try {
         const m = await loadMermaid();
         configureMermaid(m);
-        const { svg } = await m.render(id, text);
+        // 원문이 실패하면 보정본으로 한 번 더 그린다. 캐시 키와 위젯의 코드·복사는 원문 그대로다.
+        let attempt = 0;
+        const { svg } = await VizParse.renderWithRepair(text, async (src) => {
+          const renderId = attempt++ ? `mmd_${++mermaidRenderSeq}` : id;
+          try {
+            return await m.render(renderId, src);
+          } catch (err) {
+            document.getElementById(`d${renderId}`)?.remove();
+            document.getElementById(renderId)?.remove();
+            throw err;
+          }
+        });
         const cleanSvg = sanitizeMermaidSvg(svg);
         if (!cleanSvg || !cleanSvg.includes('<svg')) {
           throw new Error('Empty sanitized SVG');
@@ -5016,10 +5214,12 @@ I18N.ready.then(function() {
   }
 
   function renderMermaidInto(viewportEl, source, { onError } = {}) {
-    const applyDone = (svg) => {
+    const applyDone = (svg, theme) => {
       viewportEl.textContent = '';
       viewportEl.innerHTML = svg;
       viewportEl.dataset.renderedSvg = svg;
+      // 저장 파일의 배경: 렌더 당시 테마 기준(라이트 흰색, 다크는 위젯 배경색)
+      viewportEl.dataset.renderedBg = theme === 'dark' ? getComputedStyle(viewportEl).backgroundColor : '#ffffff';
       viewportEl.classList.add('ready');
       if (followBottom) scrollToBottom();
     };
@@ -5031,7 +5231,7 @@ I18N.ready.then(function() {
 
     const entry = ensureMermaidRendered(source);
     if (entry.status === 'done') {
-      applyDone(entry.svg);
+      applyDone(entry.svg, entry.theme);
       return;
     }
     if (entry.status === 'error') {
@@ -5040,7 +5240,7 @@ I18N.ready.then(function() {
     }
     entry.promise.then(() => {
       if (!viewportEl.isConnected) return;
-      if (entry.status === 'done') applyDone(entry.svg);
+      if (entry.status === 'done') applyDone(entry.svg, entry.theme);
       else applyError(entry.error);
     });
   }
@@ -5055,6 +5255,7 @@ I18N.ready.then(function() {
   const mermaidModalCloseBtn = document.getElementById('mermaid-modal-close');
   let mermaidModalZoom = 1;
   let mermaidModalSource = '';
+  let mermaidModalBg = '#ffffff';
 
   function applyMermaidModalZoom() {
     if (!mermaidModalCanvas) return;
@@ -5062,8 +5263,9 @@ I18N.ready.then(function() {
     if (mermaidZoomResetBtn) mermaidZoomResetBtn.textContent = `${Math.round(mermaidModalZoom * 100)}%`;
   }
 
-  function openMermaidModal(svgHtml, source, title) {
+  function openMermaidModal(svgHtml, source, title, background) {
     if (!mermaidModal || !mermaidModalCanvas || !svgHtml) return;
+    mermaidModalBg = background || '#ffffff';
     mermaidModalSource = source || '';
     mermaidModalTitle.textContent = title || 'mermaid';
     mermaidModalCanvas.innerHTML = sanitizeMermaidSvg(svgHtml);
@@ -5090,6 +5292,12 @@ I18N.ready.then(function() {
     mermaidModalZoom = 1;
     applyMermaidModalZoom();
   });
+  document.getElementById('mermaid-modal-svg')?.addEventListener('click', () => {
+    VizUI.saveDiagram(mermaidModalCanvas.querySelector('svg'), 'svg', mermaidModalBg);
+  });
+  document.getElementById('mermaid-modal-png')?.addEventListener('click', () => {
+    VizUI.saveDiagram(mermaidModalCanvas.querySelector('svg'), 'png', mermaidModalBg);
+  });
   mermaidModalCloseBtn?.addEventListener('click', closeMermaidModal);
   mermaidModal?.addEventListener('click', (e) => {
     if (e.target === mermaidModal) closeMermaidModal();
@@ -5104,12 +5312,14 @@ I18N.ready.then(function() {
       setTimeout(() => { mermaidModalCopyBtn.textContent = t('복사'); }, 1500);
     }
   });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && mermaidModal && !mermaidModal.classList.contains('hidden')) {
-      e.stopPropagation();
-      closeMermaidModal();
-    }
-  });
+  // Esc는 맨 위 층 하나만 닫는다(확대 모달 → 슬라이드 크게 보기 → 그 아래 메뉴). 다른 핸들러보다 먼저(capture) 받는다.
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (mermaidModal && !mermaidModal.classList.contains('hidden')) closeMermaidModal();
+    else if (!VizUI.closeSlides()) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 
   if (mermaidColorScheme?.addEventListener) {
     mermaidColorScheme.addEventListener('change', () => {
@@ -5184,7 +5394,7 @@ I18N.ready.then(function() {
       if (fence && fence.closed) {
         const list = savedReady?.get(rawSource);
         const reused = list && list.length > 0 ? list.shift() : null;
-        pre.replaceWith(reused || createMermaidWidget(rawSource, { rawPre: pre.cloneNode(true) }));
+        pre.replaceWith(reused || createMermaidWidget(rawSource, { rawPre: pre.cloneNode(true), fixable: true }));
         return;
       }
       const pending = savedPending && savedPending.length > 0 ? savedPending.shift() : null;
@@ -5198,7 +5408,7 @@ I18N.ready.then(function() {
     });
   }
 
-  function createMermaidWidget(source, { title = '', rawPre = null } = {}) {
+  function createMermaidWidget(source, { title = '', rawPre = null, fixable = false } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'mermaid-block';
     wrap.dataset.mermaidSource = source;
@@ -5233,6 +5443,18 @@ I18N.ready.then(function() {
     actions.appendChild(expandBtn);
     actions.appendChild(toggleBtn);
     actions.appendChild(copyBtn);
+    for (const format of ['svg', 'png']) {
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'mermaid-btn';
+      saveBtn.textContent = format.toUpperCase();
+      saveBtn.title = format === 'svg' ? t('SVG로 저장') : t('PNG로 저장');
+      saveBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (viewport.dataset.renderedSvg) VizUI.saveDiagram(viewport.querySelector('svg'), format, viewport.dataset.renderedBg);
+      });
+      actions.appendChild(saveBtn);
+    }
     header.appendChild(titleEl);
     header.appendChild(actions);
 
@@ -5272,13 +5494,13 @@ I18N.ready.then(function() {
     expandBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (viewport.dataset.renderedSvg) {
-        openMermaidModal(viewport.dataset.renderedSvg, source, title || 'mermaid');
+        openMermaidModal(viewport.dataset.renderedSvg, source, title || 'mermaid', viewport.dataset.renderedBg);
       }
     });
 
     viewport.addEventListener('click', () => {
       if (viewport.dataset.renderedSvg) {
-        openMermaidModal(viewport.dataset.renderedSvg, source, title || 'mermaid');
+        openMermaidModal(viewport.dataset.renderedSvg, source, title || 'mermaid', viewport.dataset.renderedBg);
       }
     });
 
@@ -5300,13 +5522,99 @@ I18N.ready.then(function() {
     wrap.appendChild(sourceBox);
 
     renderMermaidInto(viewport, source, {
-      onError: () => {
+      onError: (err) => {
         errorEl.classList.remove('hidden');
+        showMermaidErrorDetail(errorEl, source, err, fixable);
         setSourceVisible(true);
+        if (followBottom) scrollToBottom(); // 그리기는 늦게 끝나므로 오류 상자만큼 늘어난 높이를 따라간다
       },
     });
 
     return wrap;
+  }
+
+  // 오류 상자: 안내 아래에 오류 첫 3줄, 응답 본문의 닫힌 펜스(fixable)면 "고쳐서 다시 그리기"
+  function showMermaidErrorDetail(box, source, error, fixable) {
+    if (box.dataset.detail) return; // 테마 전환으로 다시 실패해도 한 번만
+    box.dataset.detail = '1';
+    const message = String(error?.message || error || '').split('\n').slice(0, 3).join('\n');
+    const add = (tag, className, text) => {
+      const node = document.createElement(tag);
+      node.className = className;
+      node.textContent = text;
+      box.appendChild(node);
+      return node;
+    };
+    if (message) add('div', 'mermaid-error-text', message);
+    if (!fixable || !message) return;
+    if (source.length > VizParse.MAX_FIX_CHARS) {
+      add('div', 'mermaid-error-note', t('코드가 길어 자동 수정 요청을 할 수 없습니다.'));
+      return;
+    }
+    const btn = add('button', 'mermaid-fix-btn', t('고쳐서 다시 그리기'));
+    btn.type = 'button';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      const prompt = VizParse.buildFixPrompt(I18N.getLang(), message, source);
+      if (!(await sendPresetPrompt(prompt, { skipPageContext: true }))) btn.disabled = false;
+    });
+  }
+
+  // 메시지가 확정된 시점의 후처리(멱등). 순서: 슬라이드 분할 → 코드 블록·Mermaid.
+  // 새 확정 경로를 만들면 enhanceCodeBlocks가 아니라 이 함수를 부른다(중단한 응답은 캐러셀로 바꾸지 않는다).
+  function finalizeMessageContent(container) {
+    if (!container) return;
+    VizUI.splitSlides(container);
+    enhanceCodeBlocks(container);
+  }
+
+  // 닫히지 않은(잘린) mermaid 펜스의 <pre> — "고쳐서 다시 그리기"를 두지 않는다. 열린 펜스는 항상 마지막이다.
+  function unclosedMermaidPres(container) {
+    const textEls = container.matches('[data-raw]') ? [container] : [...container.querySelectorAll('.text-block[data-raw]')];
+    return new Set(textEls
+      .filter((el) => scanMermaidFences(el.dataset.raw).at(-1)?.closed === false)
+      .map((el) => [...el.querySelectorAll('pre > code')]
+        .filter((code) => extractLangFromClassName(code.className).toLowerCase() === 'mermaid')
+        .at(-1)?.parentElement));
+  }
+
+  // 코드 블록 위의 언어 이름·복사 버튼
+  function addCodeBlockHeader(pre, codeEl, lang) {
+    const header = document.createElement('div');
+    header.className = 'code-block-header';
+
+    const langLabel = document.createElement('span');
+    langLabel.className = 'code-block-lang';
+    langLabel.textContent = lang || 'text';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'code-block-copy';
+    copyBtn.textContent = t('복사');
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(codeEl.textContent);
+        copyBtn.textContent = t('✓ 복사됨');
+      } catch {
+        copyBtn.textContent = t('복사 실패');
+      } finally {
+        setTimeout(() => { copyBtn.textContent = t('복사'); }, 1500);
+      }
+    });
+
+    header.appendChild(langLabel);
+    header.appendChild(copyBtn);
+    pre.insertBefore(header, pre.firstChild);
+    pre.dataset.enhanced = '1';
+  }
+
+  // 중단한 응답의 닫히지 않은 mermaid 펜스는 그리지 않고 코드 블록으로 되돌린다(그대로 두면 "그리는 중"으로 남는다).
+  function restorePendingMermaidFences(container) {
+    container.querySelectorAll('.mermaid-block[data-mermaid-pending="1"]').forEach((pendingEl) => {
+      const pre = pendingEl._rawPre;
+      pendingEl.replaceWith(pre);
+      addCodeBlockHeader(pre, pre.querySelector('code'), 'mermaid');
+    });
   }
 
   // 코드 블록 강조/복사 버튼은 스트리밍 중이 아니라 메시지가 확정된 시점에만
@@ -5314,6 +5622,7 @@ I18N.ready.then(function() {
   // 여기서 넣은 DOM이 계속 사라졌다 다시 생기게 된다 (copy_markdown_enhancement_plan.md §3).
   function enhanceCodeBlocks(container) {
     if (!container) return;
+    const unclosed = unclosedMermaidPres(container);
     // 스트리밍 중단 등으로 미닫힘 상태로 남은 mermaid 플레이스홀더는 최종 렌더링을 1회 시도한다.
     container.querySelectorAll('.mermaid-block[data-mermaid-pending="1"]').forEach((pendingEl) => {
       const rawSource = pendingEl.dataset.mermaidSource || '';
@@ -5328,7 +5637,7 @@ I18N.ready.then(function() {
       const lang = extractLangFromClassName(codeEl.className);
       if (lang.toLowerCase() === 'mermaid') {
         const rawSource = codeEl.textContent || '';
-        const widget = createMermaidWidget(rawSource, { rawPre: pre.cloneNode(true) });
+        const widget = createMermaidWidget(rawSource, { rawPre: pre.cloneNode(true), fixable: !unclosed.has(pre) });
         pre.replaceWith(widget);
         return;
       }
@@ -5337,32 +5646,7 @@ I18N.ready.then(function() {
         try { hljs.highlightElement(codeEl); } catch { /* 미지원 언어 등은 무강조로 방치 */ }
       }
 
-      const header = document.createElement('div');
-      header.className = 'code-block-header';
-
-      const langLabel = document.createElement('span');
-      langLabel.className = 'code-block-lang';
-      langLabel.textContent = lang || 'text';
-
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'code-block-copy';
-      copyBtn.textContent = t('복사');
-      copyBtn.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(codeEl.textContent);
-          copyBtn.textContent = t('✓ 복사됨');
-        } catch {
-          copyBtn.textContent = t('복사 실패');
-        } finally {
-          setTimeout(() => { copyBtn.textContent = t('복사'); }, 1500);
-        }
-      });
-
-      header.appendChild(langLabel);
-      header.appendChild(copyBtn);
-      pre.insertBefore(header, pre.firstChild);
-      pre.dataset.enhanced = '1';
+      addCodeBlockHeader(pre, codeEl, lang);
     });
   }
 
@@ -5538,7 +5822,7 @@ I18N.ready.then(function() {
         if (activeBlocks) {
           finalizeRunning(activeBlocks, 'error');
           renderBlocks(activeBlocks, activeBlocksContainer);
-          enhanceCodeBlocks(activeBlocksContainer); // 에러로 끊겨도 완성된 코드 블록은 강조/복사 가능하게
+          finalizeMessageContent(activeBlocksContainer); // 에러로 끊겨도 완성된 코드 블록은 강조/복사·슬라이드
         } else {
           removeTypingIndicator();
         }
@@ -5558,7 +5842,7 @@ I18N.ready.then(function() {
         if (activeBlocks) {
           finalizeRunning(activeBlocks, 'interrupted');
           renderBlocks(activeBlocks, activeBlocksContainer);
-          enhanceCodeBlocks(activeBlocksContainer);
+          finalizeMessageContent(activeBlocksContainer);
         }
         removeTypingIndicator();
       } else if (message.content && message.content.trim()) {
@@ -5651,6 +5935,11 @@ I18N.ready.then(function() {
     }
   });
 
+  VizUI.init({
+    renderMarkdown,
+    toast: showToast,
+    keepBottom: () => { if (followBottom) scrollToBottom(); }, // 읽는 중이면 "새 응답"을 켜지 않는다
+  });
   updateAgentBar();
   init();
 });

@@ -1,5 +1,21 @@
 # [📊 시각화] 빠른 실행 버튼 설계
 
+> **최종 구현은 v2.29.2의 기존 렌더러(mermaid 11.17.2)에 추가하는 방식이다** (2026-12-28).
+> 이 문서는 렌더러가 없다고 보고 쓴 설계다. 아래 차이가 본문보다 우선하고, 채택하지 않은 절은 "채택하지 않음"으로 표시했다.
+>
+> | 절 | 달라진 점 |
+> |---|---|
+> | §0·§8 버전 | mermaid 13.0.0 대신 **11.17.2**(이미 번들). `htmlLabels:true`라 `foreignObject` 라벨을 쓴다 |
+> | §8 렌더·소독 | Shadow DOM·렌더 큐·전용 소독 대신 기존 위젯(`createMermaidWidget`, `createMermaidSvgSanitizer`, 렌더 캐시). 스트리밍 중 바로 그리고 도구 카드도 그린다 |
+> | §8 테마 | "다크에서도 라이트" 대신 기존 다크 테마와 테마 전환 |
+> | §8 디렉티브 | 지우지 않는다. `initialize`의 `secure`에 `themeCSS`를 더해 막는다(정상 `theme` 디렉티브는 동작). 11.17.2에서 `themeCSS`의 `@keyframes`가 패널 문서에 전역 적용되는 것을 확인했다. `fontFamily`·`altFontFamily`·`themeVariables`로는 바뀌지 않았다 |
+> | §8 크게 보기 | `<dialog>` 대신 다이어그램은 기존 확대 모달, 슬라이드는 그 아래 층의 고정 전체 화면. 토스트를 옮기지 않는다 |
+> | §8 저장 | 배경은 렌더 당시 테마(라이트 흰색, 다크는 위젯 배경색). 위젯 헤더와 확대 모달에 버튼 |
+> | §8 오류 | 기존 오류 상자(원본 코드 표시)에 오류 첫 3줄과 버튼을 더한다 |
+> | §8 슬라이드 | 숨은 장도 함께 그린다(렌더 캐시 사용) |
+> | §10 파일 | `visuals.js`는 없다. `viz-parse.js`(순수 함수) + `viz-ui.js`(캐러셀·저장), 나머지는 `sidepanel.js`. `mermaid.LICENSE.txt`는 11.17.2 기준(SHA-256 `581ed7d74bd9048d0e3a91363927d72ef22942d7722546b27f7cc29e35390eb8`) |
+> | §12 결정 1 | 13.0.0 → 기존 11.17.2 유지 |
+
 범위: 빠른 실행 기본 버튼 [📊 시각화], Mermaid 렌더링, 슬라이드 캐러셀. 임의 HTML/SVG 실행과 CSP 완화는 하지 않는다(강화만 한다). 리뷰는 `visualize_quick_action_design_review.md`, 반영 여부는 §14.
 
 ## 0. 요약
@@ -128,15 +144,14 @@ SVG → `data:image/svg+xml` → `<img>` → canvas(2배) → `toDataURL`.
 `addBotMessage`(기록 복원 포함), `splitActiveMessage`, `handleTurnStart`, `message-complete`(정상·오류)에서 부른다. 순서는 다음과 같다.
 
 1. `[data-raw]` 텍스트 요소별 슬라이드 분할. 구간이 있으면 `before`/슬라이드/`after`를 각각 `renderMarkdown`해 **그 요소 안에** 넣는다. `.text-block` 요소와 `dataset.raw`는 바꾸지 않는다(`updateBlockElement`가 `raw` 비교로 재파싱을 건너뛰어야 한다).
-2. `enhanceCodeBlocks`. `language-mermaid`는 제외한다(hljs를 돌리지 않는다).
-3. 비동기 Mermaid 렌더.
+2. `enhanceCodeBlocks`(기존 함수). mermaid 펜스는 기존 위젯으로 바꾼다.
 
-- 멱등: 처리한 요소에 `data-finalized`, 다이어그램에 `data-viz-state`(`queued`|`rendering`|`done`|`error`)를 둔다.
-- `cancelMessage`는 코드 블록 강조·복사만 하고 시각화하지 않는다. Mermaid 블록에도 복사 머리말만 붙인다.
-- 닫히지 않은 mermaid 펜스는 그리지 않는다. 중단한 응답을 기록에서 다시 그릴 때 잘린 코드로 오류 카드가 뜨지 않게 한다.
+- 멱등: 처리한 텍스트 요소에 `data-finalized`를 둔다.
+- `cancelMessage`는 캐러셀로 바꾸지 않는다. 닫히지 않은 mermaid 플레이스홀더만 코드 블록(복사 머리말, 오류 상자·다시 그리기 없음)으로 되돌린다. 닫힌 펜스의 그림은 그대로다.
+- 닫히지 않은 mermaid 펜스는 기존 렌더러가 그리기를 시도한다. "고쳐서 다시 그리기"만 두지 않는다.
 - 슬라이드로 바뀌면 높이가 크게 줄므로 전환 뒤 `scrollToBottom()`(따라가기 상태 존중).
 
-### 로드와 렌더 큐
+### 로드와 렌더 큐 — 채택하지 않음(기존 렌더러 사용)
 - `loadMermaid()`: `<script src=chrome.runtime.getURL('sidepanel/mermaid.min.js')>`를 한 번만 넣는 single-flight Promise. 전역 이름은 `mermaid`. 실패하면 캐시를 비우고 코드는 그대로 둔다.
 - script 순서: `viz-parse.js`(전역 `VizParse`) → `visuals.js`(전역 `Visuals`) → `sidepanel.js`. 두 모듈은 `module.exports`도 둔다.
 - `initialize({startOnLoad:false, securityLevel:'strict', htmlLabels:false, flowchart:{htmlLabels:false}, suppressErrorRendering:true, theme:'default'})`. 시스템이 다크여도 `default`다. `maxEdges`는 기본값을 유지한다. 코드 50,000자 초과는 그리지 않는다.
@@ -145,7 +160,7 @@ SVG → `data:image/svg+xml` → `<img>` → canvas(2배) → `toDataURL`.
 - `render(id, code, box)`의 `box`는 `all:initial`인 화면 밖 `div`다(패널 CSS가 크기 측정에 섞이지 않게). 끝나면 지운다.
 - `IntersectionObserver`는 쓰지 않는다. 슬라이드의 다이어그램만 그 장을 처음 볼 때 그린다.
 
-### 렌더와 소독
+### 렌더와 소독 — 채택하지 않음(기존 렌더러 사용)
 1. CRLF 정규화 → `%%{…}%%` 디렉티브와 맨 앞 YAML frontmatter 제거(더 바뀌지 않을 때까지 반복).
 2. **원문 코드**로 `render`. 실패하면 전처리한 코드가 다를 때만 새 id로 한 번 더. 둘 다 실패하면(달라지지 않으면 첫 실패에서) 오류 화면.
 3. 소독:
@@ -204,11 +219,11 @@ SVG → `data:image/svg+xml` → `<img>` → canvas(2배) → `toDataURL`.
 - `data-prompt`와 입력 기록(↑/↓)은 **원문 유지**. 다른 빠른 실행 버튼과 같고, 기록 복원 뒤에는 내장 프롬프트를 구분할 방법이 없다.
 
 ### 크게 보기·저장
-- 사이드패널 안 전체 화면 `<dialog>`. 소독된 SVG를 복제해 **dialog 안의 별도 Shadow root**에 넣는다.
-- 줌 25~400%(버튼, Ctrl+휠), [맞춤]/[100%], 드래그 이동(pointer capture). 열 때는 맞춤.
-- Esc·배경 클릭으로 닫고 연 버튼에 포커스를 돌린다. dialog가 열려 있을 때의 Esc는 page-bar overlay 닫기 핸들러가 처리하지 않는다.
-- PNG: `DOMParser`/DOM에서 `viewBox` 기준으로 `width`·`height`·`xmlns`를 **덮어쓰고** `XMLSerializer`로 직렬화 → `data:` URL → canvas. 배율 `min(2, 8192 / 긴 변)`, 흰 배경.
-- SVG: 같은 직렬화 결과에 흰 배경 `rect`를 넣어 저장한다(화면과 같게).
+- 다이어그램은 기존 확대 모달을 쓴다. 슬라이드는 모달 아래 층(z-index 900)의 고정 전체 화면이다(`<dialog>`는 채택하지 않음).
+- 줌·이동은 기존 모달 동작 그대로다(25~400%·맞춤·드래그는 채택하지 않음).
+- Esc는 맨 위 층 하나만 닫는다(capture 핸들러). 슬라이드는 배경 클릭으로도 닫고 연 버튼에 포커스를 돌린다.
+- PNG: `DOMParser`/DOM에서 `viewBox` 기준으로 `width`·`height`·`xmlns`를 **덮어쓰고** `XMLSerializer`로 직렬화 → `data:` URL → canvas. 배율 `min(2, 8192 / 긴 변)`. 0.5 미만이어도 저장하고 "그림이 너무 길어 PNG 글자가 작습니다. SVG로 저장하세요." 토스트를 띄운다. 배경은 렌더 당시 테마.
+- SVG: 같은 직렬화 결과(배경 `rect` 포함)를 저장한다.
 - 파일명 `diagram-YYYYMMDD-HHmmss.svg/.png`. 실패하면 `showToast`.
 
 ### 오류와 "고쳐서 다시 그리기"
@@ -226,7 +241,7 @@ SVG → `data:image/svg+xml` → `<img>` → canvas(2배) → `toDataURL`.
 
 ## 9. 프롬프트
 
-아래 시각화 프롬프트는 측정한 판(한국어 v4, 영어 1판)에서 **두 곳만 고친 것**이고, 고친 뒤에는 모델로 재지 않았다: sequenceDiagram 참여자 이름의 따옴표 제거(따옴표가 화면에 보였다), quadrantChart의 `<br/>` 금지(§13 A). 두 언어 모두 "페이지와 같은 언어로" 쓴다.
+아래 시각화 프롬프트는 측정한 판(한국어 v4, 영어 1판)에서 **두 곳만 고친 것**이고, 고친 뒤에는 모델로 재지 않았다: sequenceDiagram 참여자 이름의 따옴표 제거(따옴표가 화면에 보였다), `<br/>`는 flowchart·sequenceDiagram·mindmap에서만 허용(mermaid 11.17.2는 다른 종류의 제목·항목에서 글자 그대로 보여 준다). 두 언어 모두 "페이지와 같은 언어로" 쓴다.
 
 ### 시각화 — 한국어
 
@@ -252,8 +267,9 @@ SVG → `data:image/svg+xml` → `<img>` → canvas(2배) → `toDataURL`.
 - 사용 가능: flowchart, sequenceDiagram, mindmap, timeline, xychart-beta, quadrantChart, pie. 그 외 종류(architecture, block, C4 등)는 쓰지 않습니다.
 - flowchart 노드·간선 라벨, xychart 축 항목, pie 항목 이름은 큰따옴표로 감쌉니다. 글자 안에 큰따옴표·꺾쇠를 넣지 않습니다. 역슬래시(\) 문자는 어디에도 쓰지 않습니다(따옴표 앞에도, 줄바꿈에도). A["글자"]처럼 그대로 씁니다.
 - mindmap·timeline·quadrantChart의 글자는 따옴표 없이 쓰고, 그 안에 : ( ) [ ] 를 넣지 않습니다.
-- sequenceDiagram의 참여자 이름은 따옴표 없이 씁니다(따옴표가 화면에 그대로 보입니다). quadrantChart에서는 <br/>를 쓰지 않습니다.
-- 줄바꿈이 필요하면 <br/>만 씁니다. 노드 글자는 짧게(20자 안팎) 쓰고, 한 블록에 다이어그램 하나, 노드는 15개 안팎으로 줄입니다.
+- sequenceDiagram의 참여자 이름은 따옴표 없이 씁니다(따옴표가 화면에 그대로 보입니다).
+- 줄바꿈이 필요하면 <br/>만 쓰되, flowchart·sequenceDiagram·mindmap에서만 씁니다. 그 밖의 종류(timeline·xychart-beta·pie·quadrantChart)에서는 제목과 항목에도 <br/>를 쓰지 않습니다(글자 그대로 보이거나 그려지지 않습니다).
+- 노드 글자는 짧게(20자 안팎) 쓰고, 한 블록에 다이어그램 하나, 노드는 15개 안팎으로 줄입니다.
 - 글자 안에 따옴표를 또 넣어야 하면 따옴표 없이 풀어 씁니다.
 - 아래는 각 종류의 최소 예시입니다. 모양을 그대로 따르세요.
 
@@ -330,8 +346,9 @@ Visualize the content of this page. Do not use any tools; answer directly.
 - Allowed: flowchart, sequenceDiagram, mindmap, timeline, xychart-beta, quadrantChart, pie. Do not use any other type (architecture, block, C4 and so on).
 - Wrap flowchart node and edge labels, xychart axis items and pie item names in double quotes. No double quotes or angle brackets inside the text. Never write a backslash (\) anywhere, neither before quotes nor for line breaks. Write A["text"] exactly like that.
 - In mindmap, timeline and quadrantChart write text without quotes, and do not put : ( ) [ ] inside it.
-- Write sequenceDiagram participant names without quotes (quotes are shown literally). Do not use <br/> in quadrantChart.
-- Use only <br/> for a line break. Keep labels short (about 20 characters), one diagram per block, about 15 nodes.
+- Write sequenceDiagram participant names without quotes (quotes are shown literally).
+- Use only <br/> for a line break, and only in flowchart, sequenceDiagram and mindmap. Do not use <br/> anywhere in other types (timeline, xychart-beta, pie, quadrantChart), titles included: it is shown literally or nothing is drawn.
+- Keep labels short (about 20 characters), one diagram per block, about 15 nodes.
 - If text would need quotes inside quotes, rephrase it without them.
 - Minimal examples of each type follow. Copy their shape exactly.
 
@@ -438,7 +455,10 @@ Code:
 - **전처리의 한계**: 라벨 안의 따옴표를 이스케이프한 `A["그는 \"안녕\"이라 함"]`은 `\"` → `"`로 바꾸면 따옴표가 일찍 닫혀 복구되지 않을 수 있다. "다시 그리기"로 처리한다.
 - 원문 렌더가 성공하면 전처리하지 않으므로, 라벨에 `\n` 글자가 남은 채 그려지는 경우는 고치지 않는다.
 - 언어 태그 없는 펜스, 문장 끝에 붙은 ```` ```mermaid ````는 다이어그램으로 인식되지 않고 글자·코드로 보인다(§13 E, 영어 10건 중 2건).
-- 아주 긴 다이어그램의 PNG는 8192px 상한 때문에 읽을 수 없게 작아진다(§13 D). SVG 저장은 영향 없다.
+- 아주 긴 다이어그램의 PNG는 8192px 상한 때문에 읽을 수 없게 작아진다(§13 D). 토스트로 SVG 저장을 권한다.
+- 저장한 SVG에 `foreignObject`(flowchart·mindmap 등의 라벨)가 있으면 일부 편집기(Inkscape·Office 등)에서 글자가 보이지 않을 수 있다. 브라우저에서는 보인다.
+- mermaid 11.17.2는 timeline·xychart·pie·quadrantChart의 제목·항목에 쓴 `<br/>`를 글자 그대로 보여 준다(13.0.0 실측 §13 A와 다르다).
+- 슬라이드 안에서 중단한 응답은 화면에서는 캐러셀로 바꾸지 않지만, 기록을 다시 그릴 때는 중단 여부를 알 수 없어 캐러셀이 된다.
 - 긴 sequence 메시지는 자동 줄바꿈이 없어 그림이 넓어진다(크게 보기로 완화).
 - 13.0.0은 새 메이저 버전이다. 파일을 고정해 넣고 올릴 때 §13 A~C를 다시 돌린다.
 - 페이지 본문의 프롬프트 인젝션으로 임의 Mermaid가 올 수 있다. 디렉티브 제거 + 소독 + Shadow DOM + CSP로 막는다. CSS 이스케이프로 감춘 `@import`는 문자열 정리를 빠져나갈 수 있으나 `style-src 'self'`가 막는다(이스케이프 우회 자체는 시험하지 않았다).

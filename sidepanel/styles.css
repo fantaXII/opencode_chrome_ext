@@ -3361,3 +3361,77 @@ button, select, input, textarea {
 .mermaid-modal-canvas svg {
   display: block;
 }
+
+/* ============================================
+   시각화: 슬라이드 / 크게 보기 / 오류 상세 / 긴 입력 접기
+   ============================================ */
+.mermaid-header { flex-wrap: nowrap; }
+.mermaid-error-text { margin-top: 4px; color: var(--text-secondary); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mermaid-error-note { margin-top: 4px; color: var(--text-secondary); }
+
+.viz-slides { margin: 8px 0; border: 1px solid var(--border); border-radius: var(--radius-m); min-width: 0; }
+.viz-slide-stage { max-height: 420px; overflow: auto; padding: 10px 12px; }
+.viz-slide[hidden] { display: none; }
+.viz-slide-nav { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid var(--border); }
+.viz-slide-count { font-size: 12px; color: var(--text-secondary); }
+.viz-slide-expand { margin-left: auto; }
+.viz-slide-nav button,
+.viz-overlay-bar button,
+.mermaid-fix-btn {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.viz-slide-nav button:hover:not(:disabled),
+.viz-overlay-bar button:hover,
+.mermaid-fix-btn:hover:not(:disabled) { border-color: var(--accent); }
+.viz-slide-nav button:disabled,
+.mermaid-fix-btn:disabled { opacity: 0.4; cursor: default; }
+.mermaid-fix-btn { margin-top: 6px; }
+
+/* 확대 모달(.mermaid-modal, z-index 1000)·토스트 아래 층 */
+.viz-overlay { position: fixed; inset: 0; z-index: 900; display: flex; padding: 8px; background: var(--backdrop); }
+.viz-overlay-panel {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  white-space: normal;
+}
+.viz-overlay-bar { display: flex; justify-content: flex-end; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.viz-overlay .viz-slides { display: flex; flex-direction: column; flex: 1; min-height: 0; margin: 0; border: 0; }
+.viz-overlay .viz-slide-stage { flex: 1; max-height: none; min-height: 0; font-size: 1.15em; }
+.viz-overlay .viz-slide-expand { display: none; }
+
+.user-text.collapsed {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
+.user-text-toggle {
+  display: block;
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--on-accent);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* 슬라이드가 든 말풍선은 내용 폭에 맞춰 줄지 않고 전체 폭을 쓴다(장마다 폭이 바뀌지 않게) */
+.message.bot-message:has(.viz-slides) { align-self: stretch; }
+.message.bot-message > .message-content:has(.viz-slides) { flex: 1; }
+.message-blocks .text-block:has(.viz-slides) { align-self: stretch; }

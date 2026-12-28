@@ -3192,7 +3192,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
           }
           // readPage: 빠른 실행 버튼·"브라우저 기준으로 읽기" — 이번 한 번은 설정과 무관하게 본문을 읽어 보낸다
-          const tabInfo = await getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
+          // skipPageContext: 다이어그램 수정 요청 등 — 설정·세션별 full과 무관하게 페이지 정보를 붙이지 않고 읽지도 않는다
+          const tabInfo = message.skipPageContext === true
+            ? {}
+            : await getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
           let replacedSessionId = null;
 
           const doSendMessage = async (sid) => {
@@ -3283,7 +3286,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         // 응답 중에 보낸 메시지: 진행 중인 구독을 유지한 채 서버 큐에 넣는다(queueMessage 참고).
         case 'queue-message': {
-          const tabInfo = await getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
+          const tabInfo = message.skipPageContext === true
+            ? {}
+            : await getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
           const result = await queueMessage(message.sessionId, message.message, tabInfo);
           sendResponse({ success: true, ...result, ...(tabInfo.pageRead && { pageRead: tabInfo.pageRead }) });
           break;

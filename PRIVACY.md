@@ -1,6 +1,6 @@
 # Privacy Policy / 개인정보처리방침
 
-**Last updated / 최종 수정일: 2026-11-20**
+**Last updated / 최종 수정일: 2026-12-28**
 
 ---
 
@@ -14,13 +14,15 @@
 |------|------|---------------|
 | Messages you type, files you attach (file paths) | When you send a message | The OpenCode server on your computer (`127.0.0.1`) |
 | Current tab's **title and URL** | When you send a message (default setting "Title & URL") | Same as above |
-| Current tab's **page content** (main text extracted from the page as shown in your browser, up to 50,000 characters) and **selected text** | Only when (a) you choose "Title, URL, content & selection" in ⚙ Settings, (b) you click a quick action button on the page bubble (e.g. "Summary") that is set to send page content, or (c) you choose "Read this time" / "Keep for this session" after the server failed to fetch the page — **and** you granted page access (for that site or all sites) | Same as above |
+| Current tab's **page content** (main text extracted from the page as shown in your browser, up to 50,000 characters) and **selected text** | Only when (a) you choose "Title, URL, content & selection" in ⚙ Settings, (b) you click a quick action button on the page bubble (e.g. "Summary", "Visualize") that is set to send page content, or (c) you choose "Read this time" / "Keep for this session" after the server failed to fetch the page — **and** you granted page access (for that site or all sites) | Same as above |
 | Settings (model, working folder, language, runtime, proxy, quick action buttons you created), debug log | Stored on your device | `chrome.storage` in your browser, and a local log file of the native host |
 | Local server password (a random value the native host generates each time it starts the OpenCode server, so that only this extension can connect to it) | Created when the server starts | Your browser's session storage (`chrome.storage.session`, cleared when the browser closes) and a file on your computer (`%LOCALAPPDATA%\OpenCodeChrome\server.json`). Sent only to the OpenCode server on your computer (`127.0.0.1`) |
 
 ### Data sent to third parties
 
 OpenCode forwards your messages, including any page title/URL/content attached as above, to the **AI model provider you configured in OpenCode** (e.g. Anthropic, OpenAI, a company-internal gateway) to generate responses. That transfer is made by OpenCode under your own account and is governed by that provider's privacy policy. The extension does not send data to any other server.
+
+When a diagram in a response cannot be drawn and you click "Fix and redraw", the extension sends only the diagram code and the error message — no page title, URL or content. Diagrams are drawn entirely inside your browser.
 
 You can turn off page information entirely by choosing "Do not send" for **Page context** in ⚙ Settings.
 
@@ -46,13 +48,15 @@ The optional Windows native host (installed separately) only starts/stops the lo
 |--------|------|-----------|
 | 입력한 메시지, 첨부한 파일(경로) | 메시지를 보낼 때 | 사용자 PC의 OpenCode 서버(`127.0.0.1`) |
 | 현재 탭의 **제목·URL** | 메시지를 보낼 때 (기본 설정 "제목·URL") | 위와 같음 |
-| 현재 탭의 **페이지 내용**(브라우저에 보이는 페이지에서 추출한 본문, 최대 50,000자)과 **선택한 텍스트** | (가) ⚙ 설정에서 "제목·URL·본문·선택 텍스트"를 골랐거나, (나) 페이지 말풍선의 빠른 실행 버튼(예: "요약") 중 본문을 함께 보내도록 된 버튼을 눌렀거나, (다) 서버가 페이지를 가져오지 못했을 때 "이번만 읽기"/"이 세션에서 계속"을 고른 경우로서, **페이지 읽기 권한(그 사이트 또는 모든 사이트)을 허용한 경우에만** | 위와 같음 |
+| 현재 탭의 **페이지 내용**(브라우저에 보이는 페이지에서 추출한 본문, 최대 50,000자)과 **선택한 텍스트** | (가) ⚙ 설정에서 "제목·URL·본문·선택 텍스트"를 골랐거나, (나) 페이지 말풍선의 빠른 실행 버튼(예: "요약", "시각화") 중 본문을 함께 보내도록 된 버튼을 눌렀거나, (다) 서버가 페이지를 가져오지 못했을 때 "이번만 읽기"/"이 세션에서 계속"을 고른 경우로서, **페이지 읽기 권한(그 사이트 또는 모든 사이트)을 허용한 경우에만** | 위와 같음 |
 | 설정값(모델, 작업 폴더, 언어, 실행 환경, 프록시, 직접 만든 빠른 실행 버튼), 디버그 로그 | 기기에 저장 | 브라우저의 `chrome.storage`, Native Host의 로컬 로그 파일 |
 | 로컬 서버 비밀번호(이 확장만 서버에 접속할 수 있도록 Native Host가 OpenCode 서버를 띄울 때마다 새로 만드는 무작위 값) | 서버를 시작할 때 생성 | 브라우저의 세션 저장소(`chrome.storage.session`, 브라우저를 닫으면 지워짐)와 PC의 파일(`%LOCALAPPDATA%\OpenCodeChrome\server.json`). 사용자 PC의 OpenCode 서버(`127.0.0.1`)로만 전송 |
 
 ### 제3자에게 전달되는 데이터
 
 OpenCode는 응답을 생성하기 위해 메시지(위와 같이 첨부된 페이지 제목·URL·내용 포함)를 **사용자가 OpenCode에 설정한 AI 모델 제공자**(예: Anthropic, OpenAI, 사내 게이트웨이)에게 전송합니다. 이 전송은 사용자 본인의 계정으로 OpenCode가 수행하며, 해당 제공자의 개인정보처리방침이 적용됩니다. 확장 프로그램은 그 밖의 어떤 서버로도 데이터를 보내지 않습니다.
+
+응답의 다이어그램이 그려지지 않아 "고쳐서 다시 그리기"를 누르면 다이어그램 코드와 오류 문구만 보내며, 페이지 제목·URL·본문은 붙이지 않습니다. 다이어그램은 브라우저 안에서만 그립니다.
 
 ⚙ 설정의 **페이지 컨텍스트**를 "보내지 않음"으로 바꾸면 페이지 정보를 전혀 보내지 않습니다.
 

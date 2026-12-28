@@ -54,7 +54,7 @@
     "default_path": "sidepanel/sidepanel.html"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; img-src 'self' data:; media-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    "extension_pages": "script-src 'self'; object-src 'none'; img-src 'self' data:; media-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'"
   },
   "commands": {
     "_execute_action": {

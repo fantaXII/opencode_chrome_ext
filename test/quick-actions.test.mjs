@@ -62,7 +62,7 @@ test('validateQuickActionInput: 이름·프롬프트 필수, 길이 제한, 사�
   assert.equal(validateQuickActionInput({ label: 'a', prompt: 'b', sites: ['not a host'] }).error, '사이트 형식이 올바르지 않습니다.');
 });
 
-test('normalizeQuickActions: 저장된 적 없으면 기본 3개, 잘못된 항목·중복은 버리고 빠진 기본 버튼은 채운다', () => {
+test('normalizeQuickActions: 저장된 적 없으면 기본 4개, 잘못된 항목·중복은 버리고 빠진 기본 버튼은 채운다', () => {
   assert.deepEqual(normalizeQuickActions(undefined), defaultQuickActions());
   assert.deepEqual(defaultQuickActions().map((a) => a.id), BUILTIN_QUICK_ACTION_IDS);
   const list = normalizeQuickActions([
@@ -74,9 +74,26 @@ test('normalizeQuickActions: 저장된 적 없으면 기본 3개, 잘못된 항�
     null, 'x',
     user('u3', { sites: ['*.company.com'] })
   ]);
-  assert.deepEqual(list.map((a) => a.id), ['summary', 'translate', 'u1', 'keypoints', 'u3']);
+  assert.deepEqual(list.map((a) => a.id), ['summary', 'u1', 'keypoints', 'translate', 'visualize', 'u3']);
   assert.equal(list.find((a) => a.id === 'keypoints').enabled, false, '끈 상태는 유지');
   assert.equal(list.find((a) => a.id === 'u1').label, 'u1');
+});
+
+test('normalizeQuickActions: 빠진 기본 버튼은 앞 기본 버튼 뒤에, 없으면 맨 앞에 넣는다', () => {
+  const b = (id, enabled = true) => ({ id, builtin: true, enabled });
+  const ids = (raw) => normalizeQuickActions(raw).map((a) => a.id);
+  // 새 버전의 visualize: translate 뒤
+  assert.deepEqual(ids([b('summary'), b('keypoints'), b('translate'), user('u1')]),
+    ['summary', 'keypoints', 'translate', 'visualize', 'u1']);
+  // 사용자가 translate를 옮겨 두었으면 따라간다
+  assert.deepEqual(ids([b('summary'), user('u1'), b('keypoints'), user('u2'), b('translate'), user('u3')]),
+    ['summary', 'u1', 'keypoints', 'u2', 'translate', 'visualize', 'u3']);
+  assert.deepEqual(ids([b('translate'), b('summary'), b('keypoints')]), ['translate', 'visualize', 'summary', 'keypoints']);
+  // translate가 없으면 translate를 먼저 채우고 그 뒤에 넣는다
+  assert.deepEqual(ids([user('u1')]), ['summary', 'keypoints', 'translate', 'visualize', 'u1']);
+  // 저장된 끈 상태는 유지
+  const off = normalizeQuickActions([b('summary'), b('visualize', false)]);
+  assert.equal(off.find((a) => a.id === 'visualize').enabled, false);
 });
 
 test('upsertQuickAction: 새 버튼은 끝에 붙고 id를 받으며, 기존 버튼은 그 자리에서 고친다', () => {
@@ -90,9 +107,9 @@ test('upsertQuickAction: 새 버튼은 끝에 붙고 id를 받으며, 기존 버
   list = r2.list;
   const r3 = upsertQuickAction(list, { id: 'qa_1000', label: '리뷰2', prompt: '요약2', sites: [] });
   assert.ok(r3.ok);
-  assert.deepEqual(r3.list.map((a) => a.id), ['summary', 'keypoints', 'translate', 'qa_1000', 'qa_1000_1']);
-  assert.equal(r3.list[3].label, '리뷰2');
-  assert.deepEqual(r3.list[3].sites, []);
+  assert.deepEqual(r3.list.map((a) => a.id), ['summary', 'keypoints', 'translate', 'visualize', 'qa_1000', 'qa_1000_1']);
+  assert.equal(r3.list[4].label, '리뷰2');
+  assert.deepEqual(r3.list[4].sites, []);
   assert.equal(upsertQuickAction(list, { id: 'summary', label: 'x', prompt: 'y' }).error, '기본 버튼은 고칠 수 없습니다.');
   assert.equal(upsertQuickAction(list, { label: '', prompt: 'y' }).ok, false);
 });
@@ -103,7 +120,7 @@ test('upsertQuickAction: 사용자 버튼은 최대 개수까지만', () => {
   const over = upsertQuickAction(list, { label: 'over', prompt: 'p' }, { now: 999 });
   assert.equal(over.ok, false);
   assert.deepEqual(over.params, { max: QUICK_ACTION_LIMITS.max });
-  // 다시 읽어도 잘리지 않는다(기본 3개 + 사용자 max개)
+  // 다시 읽어도 잘리지 않는다(기본 4개 + 사용자 max개)
   assert.equal(normalizeQuickActions(list).length, QUICK_ACTION_LIMITS.max + BUILTIN_QUICK_ACTION_IDS.length);
 });
 
@@ -176,10 +193,10 @@ test('mergeQuickActions: 기존 순서·숨김은 유지, 잘못된 항목·기�
   const res = mergeQuickActions(base, incoming, { now: 1 });
   assert.equal(res.added, 2);
   assert.equal(res.skipped, 5);
-  assert.deepEqual(res.list.slice(0, 4), base);
-  assert.deepEqual(res.list[4], { id: 'qa_1', label: 'ok', prompt: 'do it', sites: ['a.example.com'], readPage: true });
-  assert.equal(res.list[5].label, 'other');
-  assert.notEqual(res.list[5].id, 'mine');
+  assert.deepEqual(res.list.slice(0, base.length), base);
+  assert.deepEqual(res.list[base.length], { id: 'qa_1', label: 'ok', prompt: 'do it', sites: ['a.example.com'], readPage: true });
+  assert.equal(res.list[base.length + 1].label, 'other');
+  assert.notEqual(res.list[base.length + 1].id, 'mine');
 
   const many = Array.from({ length: QUICK_ACTION_LIMITS.max + 3 }, (_, i) => ({ label: `b${i}`, prompt: 'p' }));
   const full = mergeQuickActions(defaultQuickActions(), many, { now: 2 });

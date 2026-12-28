@@ -178,7 +178,7 @@ test('빠른 실행 버튼 저장·조회·이동·숨김·삭제와 변경 알�
   t.after(done);
   const url = 'https://github.com/o/r/pull/1';
   let res = await bg.send({ action: 'get-quick-actions', url });
-  assert.deepEqual(res.actions.map((a) => [a.id, a.visible]), [['summary', true], ['keypoints', true], ['translate', true]]);
+  assert.deepEqual(res.actions.map((a) => [a.id, a.visible]), [['summary', true], ['keypoints', true], ['translate', true], ['visualize', true]]);
 
   const saved = await bg.send({ action: 'save-quick-action', quickAction: { label: '🔍 리뷰', prompt: '리뷰 관점으로 요약', sites: ['github.com'] } });
   assert.equal(saved.success, true);
@@ -195,7 +195,7 @@ test('빠른 실행 버튼 저장·조회·이동·숨김·삭제와 변경 알�
 
   await bg.send({ action: 'move-quick-action', id, dir: -1, url });
   res = await bg.send({ action: 'get-quick-actions', url });
-  assert.deepEqual(res.actions.map((a) => a.id), ['summary', 'keypoints', id, 'translate']);
+  assert.deepEqual(res.actions.map((a) => a.id), ['summary', 'keypoints', 'translate', id, 'visualize']);
 
   await bg.send({ action: 'set-quick-action-enabled', id: 'summary', enabled: false });
   res = await bg.send({ action: 'get-quick-actions', url });
@@ -207,6 +207,23 @@ test('빠른 실행 버튼 저장·조회·이동·숨김·삭제와 변경 알�
   await bg.send({ action: 'delete-quick-action', id });
   await bg.send({ action: 'delete-quick-action', id: 'translate' }); // 기본 버튼은 지워지지 않는다
   res = await bg.send({ action: 'get-quick-actions', url });
-  assert.deepEqual(res.actions.map((a) => a.id), ['summary', 'keypoints', 'translate']);
+  assert.deepEqual(res.actions.map((a) => a.id), ['summary', 'keypoints', 'translate', 'visualize']);
   assert.ok(Array.isArray(bg.localStorage.quickActions), 'chrome.storage.local.quickActions에 저장');
+});
+
+test('skipPageContext는 전역 full·세션별 full에서도 페이지 정보를 붙이지 않고 탭을 읽지 않는다', async (t) => {
+  const { bg, calls, promptText, done } = await setup({ local: { pageContext: 'full' }, content: okContent() });
+  t.after(done);
+  await bg.send({ action: 'set-session-page-context', sessionId: SID, mode: 'full' });
+  const res = await bg.send({ action: 'send-message', sessionId: SID, message: 'fix', skipPageContext: true });
+  assert.equal(res.success, true);
+  assert.equal(res.pageRead, undefined);
+  assert.equal(await promptText(0), 'fix');
+
+  // 응답 중 대기 메시지도 같다
+  const queued = await bg.send({ action: 'queue-message', sessionId: SID, message: 'fix2', skipPageContext: true });
+  assert.equal(queued.queued, true);
+  assert.equal(queued.pageRead, undefined);
+  assert.equal(await promptText(1), 'fix2');
+  assert.equal(calls.length, 0, '본문을 읽지 않는다');
 });
