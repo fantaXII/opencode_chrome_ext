@@ -1,6 +1,7 @@
 // 실제 background.js를 Node에서 불러오는 하네스.
 // - chrome API는 메모리 스텁으로 대체하고, runtime.onMessage 리스너를 잡아 사이드패널처럼 메시지를 보낸다.
 // - 서버 탐색 포트와 타임아웃 상수만 소스 치환으로 바꾼다(로직은 손대지 않는다).
+// - 테스트 파일은 병렬로 돌아 부하 중에는 응답이 몇 초씩 밀린다. 벽시계 제한은 넉넉히 둔다(HEALTH_TIMEOUT_MS, WAIT_FLOOR_MS).
 // background.js 모듈 상태(sessions, eventSources 등)는 load()마다 새로 만들어진다.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,6 +10,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let loadSeq = 0;
+// health 확인 제한(제품 1.5초). 부하 중 넘기면 '서버 연결 실패'가 되어 테스트가 엉뚱한 곳에서 실패한다.
+const HEALTH_TIMEOUT_MS = 20000;
+// waitFor는 조건이 차면 바로 돌아오므로 상한이 길어도 통과하는 테스트는 느려지지 않는다.
+const WAIT_FLOOR_MS = 20000;
 
 function createStorageArea(initial = {}) {
   const data = { ...initial };
@@ -82,6 +87,8 @@ export async function loadBackground({ port, constants = {}, local = {}, session
   };
   replace(/const DEFAULT_PORT = \d+;/, `const DEFAULT_PORT = ${port};`, 'DEFAULT_PORT');
   replace(/const MAX_PORT_CHECK = \d+;/, 'const MAX_PORT_CHECK = 1;', 'MAX_PORT_CHECK');
+  replace(/controller\.abort\(\), 1500\);/, `controller.abort(), ${HEALTH_TIMEOUT_MS});`, 'health 확인 제한');
+  replace(/probeV2\(ocFetch, port\)/, `probeV2(ocFetch, port, ${HEALTH_TIMEOUT_MS})`, 'v2 확인 제한');
   for (const [name, value] of Object.entries(constants)) {
     replace(new RegExp(`const ${name} = [^;]+;`), `const ${name} = ${value};`, name);
   }
@@ -128,10 +135,10 @@ export async function loadBackground({ port, constants = {}, local = {}, session
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** cond()가 참이 될 때까지 기다린다(최대 timeoutMs). */
+/** cond()가 참이 될 때까지 기다린다(최대 timeoutMs와 WAIT_FLOOR_MS 중 큰 값). */
 export async function waitFor(cond, timeoutMs = 3000, label = 'condition') {
   const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() - start < Math.max(timeoutMs, WAIT_FLOOR_MS)) {
     if (cond()) return;
     await sleep(10);
   }

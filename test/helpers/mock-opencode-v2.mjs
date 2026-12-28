@@ -43,9 +43,9 @@ export async function startMockOpencodeV2({ password = null, version = '2.3.2', 
     agents: [],          // GET /api/agent의 data
     commands: [],        // GET /api/command의 data
     skills: [],          // GET /api/skill의 data
-    // 이 시각(epoch ms)까지는 카탈로그를 읽는 중처럼 /api/model·/api/provider·/api/skill이 빈 목록을 200으로 준다
+    // /api/model 요청이 이 횟수만큼 올 때까지는 카탈로그를 읽는 중처럼 /api/model·/api/provider·/api/skill이 빈 목록을 200으로 준다
     // (2.6.4 실측: 서버가 뜬 뒤 약 3초간). modelRequests는 /api/model 요청 수.
-    catalogWarmUntil: 0,
+    catalogWarmRequests: 0,
     modelRequests: 0,
     mcp: [],             // GET /api/mcp의 data [{name, status:{status, error?}}]
     mcpToggles: [],      // [{ name, action, directory }]
@@ -114,8 +114,12 @@ export async function startMockOpencodeV2({ password = null, version = '2.3.2', 
     }
     const loc = { directory: req.headers['x-opencode-directory'] || '/mockv2' };
     const list = (data) => { state.listHeaders[p] = req.headers['x-opencode-directory'] || null; return json(res, 200, { location: loc, data }); };
-    const warming = Date.now() < state.catalogWarmUntil;
-    if (p === '/api/model') { state.modelRequests++; return list(warming ? [] : state.models); }
+    const warming = state.catalogWarmRequests > 0;
+    if (p === '/api/model') {
+      state.modelRequests++;
+      if (warming) state.catalogWarmRequests--;
+      return list(warming ? [] : state.models);
+    }
     if (p === '/api/provider') return list(warming ? [] : state.providers);
     if (p === '/api/model/default') return json(res, 200, { location: loc, data: state.defaultModel });
     if (p === '/api/agent') return list(state.agents);

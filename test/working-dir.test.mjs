@@ -59,6 +59,8 @@ test('기존 세션에 보내는 프롬프트·상태 확인은 그 세션의 �
       server.emit(ev.textPart(sid)); server.emit(ev.delta(sid, 'working...'));
       await new Promise((r) => { finish = r; });          // 조용한 상태로 오래 걸린다
       server.emit(ev.delta(sid, ' done'));
+      // 마지막 청크를 받은 뒤에 idle로 바꾼다. 같이 바꾸면 조용한 구간 확인의 idle 응답이 SSE 청크를 앞지를 수 있다.
+      await waitFor(() => bg.sent.some((m) => m.action === 'message-chunk' && m.chunk === ' done'), 5000, 'last chunk');
       server.state.statusMap = {};
       server.emit(ev.idle(sid));
     }, 20);
@@ -66,7 +68,7 @@ test('기존 세션에 보내는 프롬프트·상태 확인은 그 세션의 �
   await bg.send({ action: 'send-message', sessionId: b.sessionId, message: 'hi' });
   assert.equal(server.state.promptDirs.at(-1), X, '프롬프트는 B 세션의 폴더(X)로');
 
-  await new Promise((r) => setTimeout(r, 600)); // 상태 확인이 여러 번 돈다
+  await waitFor(() => server.state.statusRequests.length >= 3, 5000, 'status checks'); // 상태 확인이 여러 번 돈다
   const completeB = () => bg.sent.find((m) => m.action === 'message-complete' && m.sessionId === b.sessionId);
   assert.equal(completeB(), undefined, 'Y로 상태를 물어 idle로 오인해 일찍 끝내면 안 된다');
   assert.ok(server.state.statusRequests.length > 0 && server.state.statusRequests.every((d) => d === X),
@@ -91,12 +93,18 @@ test('폴더를 바꾸거나 탭을 닫아도 이전 세션은 남고, 응답 �
   const { server, bg, done } = await setup();
   t.after(done);
   const a = await bg.send({ action: 'get-tab-session', tabId: 1, title: 'A' });
+  // 응답 중인 세션은 서버 상태도 busy다. 비워 두면(idle) 조용한 구간 확인(STREAM_QUIET_CHECK_MS)이
+  // 응답을 끝난 것으로 처리해, 느린 실행에서는 폴더 변경 전에 구독이 사라진다.
+  server.state.statusMap = { [a.sessionId]: { type: 'busy' } };
   server.state.onPrompt = (req, res, sid) => {
     res.writeHead(204); res.end();
-    setTimeout(() => { server.emit(ev.busy(sid)); server.emit(ev.user(sid, 'msg_u')); server.emit(ev.assistant(sid)); }, 20);
+    setTimeout(() => {
+      server.emit(ev.busy(sid)); server.emit(ev.user(sid, 'msg_u')); server.emit(ev.assistant(sid));
+      server.emit(ev.textPart(sid)); server.emit(ev.delta(sid, 'working...'));
+    }, 20);
   };
   await bg.send({ action: 'send-message', sessionId: a.sessionId, message: 'long job' });
-  await new Promise((r) => setTimeout(r, 80));
+  await waitFor(() => bg.sent.some((m) => m.action === 'message-chunk' && m.sessionId === a.sessionId), 5000, 'answering');
   const res = await bg.send({ action: 'set-working-directory', directory: Y, tabId: 1, sessionId: a.sessionId });
   assert.deepEqual(server.state.deleted, []);
   assert.deepEqual(server.state.aborts, [a.sessionId], '응답 중이던 이전 세션은 중단한다');

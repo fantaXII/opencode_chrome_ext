@@ -36,7 +36,7 @@ test('탭을 닫아도 서버 세션(대화 기록)은 지우지 않는다(TUI�
 
   const s = await bg.send({ action: 'get-tab-session', tabId: TAB, title: 't' });
   bg.closeTab(TAB);
-  await new Promise((r) => setTimeout(r, 50));
+  await waitFor(() => !(bg.sessionStorage.tabSessions || []).some(([id]) => id === TAB), 3000, 'tab detached');
   assert.deepEqual(server.state.deleted, [], '세션을 삭제하면 /sessions로 이어갈 수 없다');
   assert.ok(!(bg.sessionStorage.tabSessions || []).some(([id]) => id === TAB), '탭-세션 연결은 끊는다');
   // /sessions로 다시 불러올 수 있다

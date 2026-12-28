@@ -1,28 +1,28 @@
 // 실행: node --test test/stream-stall.test.mjs
 // opencode가 느리거나(제공자 retry/backoff) 멈출 때 background.js의 응답 스트림 처리를 가짜 서버로 재현한다.
 // 실제 background.js를 불러오고, 시간 상수만 짧게 줄인다.
-//  - 응답 제한 시간: 설정값 5(분)에 단위(RESPONSE_TIMEOUT_UNIT_MS)를 idleMs/5로 바꿔 → 300ms
+//  - 응답 제한 시간: 설정값 5(분)에 단위(RESPONSE_TIMEOUT_UNIT_MS)를 idleMs/5로 바꿔 → 4초. 부하 중 이벤트가 몇 초 밀려도 끊기지 않게 둔다(2초로는 모자랐다)
 //    (timeoutMin: null이면 설정 없음 = 기본값 "제한 없음")
-//  - 전송 제한 200ms, 조용할 때 상태 확인 간격 quietMs(기본은 길게 둬서 기존 테스트에 끼어들지 않게 한다)
+//  - 전송 제한 10초(전송 시간 초과 테스트만 200ms), 조용할 때 상태 확인 간격 quietMs(기본은 길게 둬서 기존 테스트에 끼어들지 않게 한다)
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startMockOpencode, ev } from './helpers/mock-opencode.mjs';
 import { loadBackground, sleep, waitFor } from './helpers/background-harness.mjs';
 
-const IDLE_MS = 300;
-const SEND_MS = 200;
+const IDLE_MS = 4000;
+const SEND_MS = 10000;
 const QUEUE_GRACE_MS = 150;
 const SID = 'ses_test';
 
-async function setup({ local = {}, idleMs = IDLE_MS, timeoutMin = 5, quietMs = 60000 } = {}) {
+async function setup({ local = {}, idleMs = IDLE_MS, timeoutMin = 5, quietMs = 60000, sendMs = SEND_MS, queueGraceMs = QUEUE_GRACE_MS } = {}) {
   const server = await startMockOpencode();
   const bg = await loadBackground({
     port: server.port,
     constants: {
       RESPONSE_TIMEOUT_UNIT_MS: idleMs / 5,
-      PROMPT_SEND_TIMEOUT_MS: SEND_MS,
+      PROMPT_SEND_TIMEOUT_MS: sendMs,
       STREAM_QUIET_CHECK_MS: quietMs,
-      QUEUE_IDLE_GRACE_MS: QUEUE_GRACE_MS
+      QUEUE_IDLE_GRACE_MS: queueGraceMs
     },
     local: {
       selectedModel: { providerID: 'mock', modelID: 'model' },
@@ -52,7 +52,7 @@ function startAnswering(server) {
 test('재시도 대기(next)가 무응답 제한보다 길어도 중단하지 않고 응답을 받는다', async (t) => {
   const { server, bg, forSession, complete, done } = await setup();
   t.after(done);
-  const backoffMs = IDLE_MS * 3; // Retry-After가 긴 레이트 리밋
+  const backoffMs = IDLE_MS * 1.5; // Retry-After가 긴 레이트 리밋
   server.state.onPrompt = (req, res) => {
     res.writeHead(204); res.end();
     setTimeout(() => {
@@ -107,23 +107,25 @@ test('재시도 시각이 지나도 아무 이벤트가 없으면 결국 타임�
 });
 
 test('prompt 전송이 시간 초과되면 스트림을 정리해 늦게 온 응답이 패널에 섞이지 않는다', async (t) => {
-  const { server, bg, forSession, done } = await setup();
+  // 무응답 타이머는 끈다: 제품 값은 5분 이상이라 SSE 연결(5초)+전송(15초)보다 먼저 끝날 수 없는데,
+  // 테스트에서 짧게 두면 연결이 늦을 때 타이머의 abort가 하나 더 기록된다.
+  const { server, bg, forSession, done } = await setup({ timeoutMin: null, sendMs: 200 });
   t.after(done);
-  server.state.onPrompt = (req, res) => {
-    // 서버가 전송 제한보다 늦게 프롬프트를 받아들이고 처리까지 한다
-    setTimeout(() => {
-      if (!res.destroyed) { res.writeHead(204); res.end(); }
-      startAnswering(server);
-      server.emit(ev.delta(SID, 'late answer'));
-      server.emit(ev.idle(SID));
-    }, SEND_MS * 2);
-  };
+  let pending;
+  server.state.onPrompt = (req, res) => { pending = res; }; // 전송 제한이 지날 때까지 응답하지 않는다
 
   const res = await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
   assert.ok(res?.error, '전송 실패가 사이드패널에 알려져야 한다');
   const failedAt = Date.now();
 
-  await sleep(SEND_MS * 4);
+  // 서버가 뒤늦게 프롬프트를 받아들이고 처리까지 한다
+  await waitFor(() => pending, 3000, 'prompt request');
+  if (!pending.destroyed) { pending.writeHead(204); pending.end(); }
+  startAnswering(server);
+  server.emit(ev.delta(SID, 'late answer'));
+  server.emit(ev.idle(SID));
+
+  await sleep(1000); // 오면 안 되는 것을 확인하는 구간
   const late = bg.sent.filter((m) => m.sessionId === SID && m.at >= failedAt
     && ['message-chunk', 'message-complete'].includes(m.action));
   assert.deepEqual(late.map((m) => m.action), [], '실패를 알린 뒤에는 이 프롬프트의 청크/완료가 오면 안 된다');
@@ -146,7 +148,7 @@ test('사용자가 중단한 뒤에는 남은 무응답 타이머가 뒤늦게 �
   assert.deepEqual(server.state.aborts, [SID]); // 중단 버튼 → 서버 abort 1회
   const cancelledAt = Date.now();
 
-  await sleep(IDLE_MS * 3);
+  await sleep(IDLE_MS * 1.5);
   const late = bg.sent.filter((m) => m.sessionId === SID && m.at >= cancelledAt && m.action === 'message-complete');
   assert.deepEqual(late, [], '중단 후 타임아웃 오류가 뒤늦게 오면 안 된다');
   assert.deepEqual(server.state.aborts, [SID], '중단 후 타이머가 서버 세션을 다시 abort하면 안 된다(다음 프롬프트를 죽인다)');
@@ -155,7 +157,7 @@ test('사용자가 중단한 뒤에는 남은 무응답 타이머가 뒤늦게 �
 test('작업 폴더를 지정한 상태에서 SSE가 재연결돼도 진행 중인 응답을 완료로 오인하지 않는다', async (t) => {
   const WORK = '/work/project';
   // 재연결은 끊긴 뒤 0.5초 후에 일어나므로 무응답 제한을 그보다 넉넉히 둔다
-  const { server, bg, complete, done } = await setup({ local: { workingDirectory: WORK }, idleMs: 3000 });
+  const { server, bg, complete, done } = await setup({ local: { workingDirectory: WORK }, idleMs: 30000 });
   t.after(done);
   server.state.sessionDirs[SID] = WORK;              // 세션은 작업 폴더에서 만들어졌다
   server.state.statusDirectory = WORK;               // 상태는 이 디렉터리 instance에만 있다
@@ -168,7 +170,7 @@ test('작업 폴더를 지정한 상태에서 SSE가 재연결돼도 진행 중�
       await sleep(50);
       server.dropStreams();                          // 응답 도중 스트림이 끊긴다
       await waitFor(() => server.clientCount > 0, 5000, 'reconnect');
-      await sleep(200);                              // 재연결 직후 상태 확인이 끝날 시간
+      await waitFor(() => server.state.statusRequests.length > 0, 5000, 'status check after reconnect');
       server.emit(ev.delta(SID, 'part2'));
       server.state.statusMap = {};
       server.emit(ev.idle(SID));
@@ -199,9 +201,9 @@ test('하위 에이전트(task)가 오래 일하면 진행 상황이 task 카드
       server.emit(task('running'));
       server.emit({ type: 'session.created', properties: { info: { id: CHILD, parentID: SID, agent: 'explore', title: 'Extract pricing (@explore subagent)' } } });
       server.emit(task('running', { parentSessionId: SID, sessionId: CHILD }));
-      // 하위 에이전트가 무응답 제한(300ms)보다 오래 일한다: 단계·도구가 이어진다
+      // 하위 에이전트가 무응답 제한보다 오래 일한다: 단계·도구가 이어진다
       for (let i = 1; i <= 4; i++) {
-        await sleep(IDLE_MS / 2);
+        await sleep(IDLE_MS / 3);
         server.emit(child({ id: `step${i}`, type: 'step-start' }));
         server.emit(child({ id: `tool${i}`, type: 'tool', tool: 'bash', state: { status: 'running' } }));
         server.emit(child({ id: `tool${i}`, type: 'tool', tool: 'bash', state: { status: 'completed' } }));
@@ -229,12 +231,12 @@ test('하위 에이전트(task)가 오래 일하면 진행 상황이 task 카드
 test('정상 흐름: 느리지만 계속 delta가 오면 무응답 제한을 넘겨도 완료된다', async (t) => {
   const { server, bg, complete, done } = await setup();
   t.after(done);
-  const steps = 6; // 총 6 * (IDLE_MS/2) = IDLE_MS*3 동안 스트리밍
+  const steps = 6; // 총 6 * (IDLE_MS/4) = IDLE_MS*1.5 동안 스트리밍
   server.state.onPrompt = (req, res) => {
     res.writeHead(204); res.end();
     setTimeout(async () => {
       startAnswering(server);
-      for (let i = 0; i < steps; i++) { await sleep(IDLE_MS / 2); server.emit(ev.delta(SID, `${i}`)); }
+      for (let i = 0; i < steps; i++) { await sleep(IDLE_MS / 4); server.emit(ev.delta(SID, `${i}`)); }
       server.emit(ev.idle(SID));
     }, 20);
   };
@@ -250,23 +252,24 @@ test('정상 흐름: 느리지만 계속 delta가 오면 무응답 제한을 넘
 
 test('제한 시간 없음(기본): 이벤트 없이 오래 걸려도 서버가 busy면 끊지 않고 "처리 중 확인"을 알린다', async (t) => {
   const QUIET = 100;
-  const { server, bg, complete, parts, done } = await setup({ timeoutMin: null, quietMs: QUIET });
+  const { server, bg, forSession, complete, parts, done } = await setup({ timeoutMin: null, quietMs: QUIET });
   t.after(done);
   server.state.statusMap = { [SID]: { type: 'busy' } };
-  const thinkMs = QUIET * 8; // 첫 토큰까지 오래 걸리는 느린 LLM
   server.state.onPrompt = (req, res) => {
     res.writeHead(204); res.end();
     setTimeout(async () => {
       startAnswering(server);
-      await sleep(thinkMs);
+      // 첫 토큰까지 오래 걸리는 느린 LLM: 상태 확인이 두 번 이상 돈 뒤에 응답한다
+      await waitFor(() => parts('heartbeat').length >= 2, 5000, 'two heartbeats');
       server.emit(ev.delta(SID, 'slow answer'));
+      await waitFor(() => forSession('message-chunk').length > 0, 5000, 'chunk');
       server.state.statusMap = {};
       server.emit(ev.idle(SID));
     }, 20);
   };
 
   await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
-  await waitFor(() => complete(), thinkMs + 3000, 'message-complete');
+  await waitFor(() => complete(), 5000, 'message-complete');
   assert.equal(complete().error, undefined);
   assert.equal(complete().content, 'slow answer');
   assert.deepEqual(server.state.aborts, [], '제한 시간이 없으면 서버 세션을 abort하지 않는다');
@@ -277,13 +280,15 @@ test('제한 시간 없음(기본): 이벤트 없이 오래 걸려도 서버가 
 
 test('제한 시간 없음: 완료 이벤트를 놓쳐도 상태 확인에서 idle이면 완료 처리한다', async (t) => {
   const QUIET = 100;
-  const { server, bg, complete, done } = await setup({ timeoutMin: null, quietMs: QUIET });
+  const { server, bg, forSession, complete, done } = await setup({ timeoutMin: null, quietMs: QUIET });
   t.after(done);
+  server.state.statusMap = { [SID]: { type: 'busy' } };
   server.state.onPrompt = (req, res) => {
     res.writeHead(204); res.end();
-    setTimeout(() => {
+    setTimeout(async () => {
       startAnswering(server);
       server.emit(ev.delta(SID, 'done text'));
+      await waitFor(() => forSession('message-chunk').length > 0, 5000, 'chunk');
       server.state.statusMap = {}; // idle 이벤트 없이 끝남(유실)
     }, 20);
   };
@@ -296,14 +301,15 @@ test('제한 시간 없음: 완료 이벤트를 놓쳐도 상태 확인에서 id
 
 test('제한 시간 없음: 서버가 사라지면 상태 확인이 연속 실패한 뒤 오류로 끝낸다', async (t) => {
   const QUIET = 100;
-  const { server, bg, complete, closeServer, done } = await setup({ timeoutMin: null, quietMs: QUIET });
+  const { server, bg, forSession, complete, closeServer, done } = await setup({ timeoutMin: null, quietMs: QUIET });
   t.after(done);
+  server.state.statusMap = { [SID]: { type: 'busy' } }; // 응답 중이다. idle이면 서버가 닫히기 전에 완료 처리될 수 있다
   server.state.onPrompt = (req, res) => {
     res.writeHead(204); res.end();
     setTimeout(async () => {
       startAnswering(server);
       server.emit(ev.delta(SID, 'partial'));
-      await sleep(30);
+      await waitFor(() => forSession('message-chunk').length > 0, 5000, 'partial chunk');
       await closeServer();
     }, 20);
   };
@@ -360,7 +366,8 @@ test('대기 메시지: 응답 중에 보낸 메시지가 서버 큐에서 처�
 });
 
 test('대기 메시지: 접수 직후 idle이 지나가도 완료로 끝내지 않고 이어지는 처리를 받는다', async (t) => {
-  const { server, bg, complete, done } = await setup({ timeoutMin: null });
+  // 유예는 길게 둔다: idle → busy 사이가 부하로 밀려 유예를 넘기면 다른 시나리오(미처리)가 된다
+  const { server, bg, forSession, complete, done } = await setup({ timeoutMin: null, queueGraceMs: 30000 });
   t.after(done);
   server.state.onPrompt = (req, res) => {
     res.writeHead(204); res.end();
@@ -382,7 +389,7 @@ test('대기 메시지: 접수 직후 idle이 지나가도 완료로 끝내지 �
   };
 
   await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
-  await sleep(80);
+  await waitFor(() => forSession('message-chunk').length > 0, 5000, 'first chunk');
   const res = await bg.send({ action: 'queue-message', sessionId: SID, message: 'more' });
   assert.equal(res.queued, true);
   await waitFor(() => complete(), 3000, 'message-complete');
@@ -391,7 +398,7 @@ test('대기 메시지: 접수 직후 idle이 지나가도 완료로 끝내지 �
 });
 
 test('대기 메시지: 서버가 끝내 처리하지 않으면 잠시 뒤 완료 처리한다(사이드패널이 미처리로 표시)', async (t) => {
-  const { server, bg, complete, done } = await setup({ timeoutMin: null });
+  const { server, bg, forSession, complete, done } = await setup({ timeoutMin: null });
   t.after(done);
   let queuedAt = 0;
   server.state.onPrompt = (req, res) => {
@@ -405,7 +412,7 @@ test('대기 메시지: 서버가 끝내 처리하지 않으면 잠시 뒤 완�
   };
 
   await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
-  await sleep(80);
+  await waitFor(() => forSession('message-chunk').length > 0, 5000, 'first chunk');
   await bg.send({ action: 'queue-message', sessionId: SID, message: 'more' });
   await waitFor(() => complete(), 3000, 'message-complete');
   assert.ok(complete().at - queuedAt >= QUEUE_GRACE_MS, '유예 시간 동안은 완료를 미룬다');
