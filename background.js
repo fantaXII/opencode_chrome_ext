@@ -46,6 +46,7 @@ const STREAM_ASK_TIMEOUT_MS = 30 * 60 * 1000; // 제한 시간이 켜져 있을 
 const STREAM_QUIET_CHECK_MS = 60000;        // 이만큼 조용하면 /session/status로 서버 상태를 확인한다
 const STREAM_SERVER_LOST_CHECKS = 3;        // 상태 확인이 연속 이만큼 실패하면 서버가 사라진 것으로 본다
 const QUEUE_IDLE_GRACE_MS = 3000;           // 대기 메시지가 남은 채 idle이 오면 이만큼 기다렸다 다시 확인한다
+const QUIET_IDLE_SETTLE_MS = 1500;          // 조용한 구간 확인이 idle을 보면 이만큼 기다려 SSE의 마지막 이벤트가 오는지 본다
 const PROMPT_SEND_TIMEOUT_MS = 15000;       // prompt_async 요청 자체의 제한
 const PAGE_BODY_MAX_CHARS = 50000;          // 브라우저에서 읽어 보내는 페이지 본문 상한
 const PAGE_BODY_MIN_CHARS = 200;            // 이보다 짧으면 본문을 읽지 못한 것으로 보고 안내한다
@@ -2319,6 +2320,7 @@ function subscribeToEvents(sessionId, port, onChunk, onComplete, onPart, { direc
     let queuedSent = 0;      // 접수 요청한 대기 메시지 수
     let queuedConsumed = 0;  // 서버가 처리를 시작한 대기 메시지 수
     let queueGraceTimer = null;
+    let quietSettleTimer = null;
     // 사이드패널이 탭 전환·재오픈 후 진행 중인 응답을 이어 그리기 위한 현재 상태(get-session-history의 stream).
     controller.snapshot = () => ({
       turnParentId,
@@ -2347,6 +2349,7 @@ function subscribeToEvents(sessionId, port, onChunk, onComplete, onPart, { direc
       completed = true;
       clearTimeout(timeoutId);
       clearTimeout(queueGraceTimer);
+      clearTimeout(quietSettleTimer);
       clearInterval(quietTimer);
     }, { once: true });
     // 이 구독이 아직 eventSources에 등록된 것일 때만 지운다(새 프롬프트가 대체한 구독을 지우지 않게).
@@ -2524,8 +2527,20 @@ function subscribeToEvents(sessionId, port, onChunk, onComplete, onPart, { direc
         }
         if (pendingAsks.size > 0) return; // 사용자 응답 대기 카드가 있으면 건드리지 않는다
         if (assistantMessageId) {
-          debugLog('WARN', `Quiet check: session idle but no completion event - sessionId=${sessionId}, quietSec=${quietSec}`);
-          await completeAsIdle('quiet-check');
+          // 상태 응답이 SSE의 마지막 이벤트(delta·idle)보다 먼저 도착했을 수 있다(서버는 idle로 바꾼 직후, 이벤트는 아직 전송 중).
+          // 바로 끝내면 마지막 청크가 잘리므로 짧게 기다려, 그 사이 이벤트가 오면(lastActivityAt 갱신) 계속 받는다.
+          if (quietSettleTimer) return;
+          const idleSeenAt = Date.now();
+          debugLog('WARN', `Quiet check: session idle but no completion event - sessionId=${sessionId}, quietSec=${quietSec}, settling ${QUIET_IDLE_SETTLE_MS}ms`);
+          quietSettleTimer = setTimeout(() => {
+            quietSettleTimer = null;
+            if (completed || controller.signal.aborted) return;
+            if (lastActivityAt > idleSeenAt) {
+              debugLog('INFO', `Quiet check: events arrived while settling - continue - sessionId=${sessionId}`);
+              return;
+            }
+            completeAsIdle('quiet-check').catch(() => {});
+          }, QUIET_IDLE_SETTLE_MS);
           return;
         }
         if (++quietIdleNoAssistant >= 2) {

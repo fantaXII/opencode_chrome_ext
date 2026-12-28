@@ -14,7 +14,7 @@ const SEND_MS = 10000;
 const QUEUE_GRACE_MS = 150;
 const SID = 'ses_test';
 
-async function setup({ local = {}, idleMs = IDLE_MS, timeoutMin = 5, quietMs = 60000, sendMs = SEND_MS, queueGraceMs = QUEUE_GRACE_MS } = {}) {
+async function setup({ local = {}, idleMs = IDLE_MS, timeoutMin = 5, quietMs = 60000, sendMs = SEND_MS, queueGraceMs = QUEUE_GRACE_MS, settleMs = 200 } = {}) {
   const server = await startMockOpencode();
   const bg = await loadBackground({
     port: server.port,
@@ -22,7 +22,8 @@ async function setup({ local = {}, idleMs = IDLE_MS, timeoutMin = 5, quietMs = 6
       RESPONSE_TIMEOUT_UNIT_MS: idleMs / 5,
       PROMPT_SEND_TIMEOUT_MS: sendMs,
       STREAM_QUIET_CHECK_MS: quietMs,
-      QUEUE_IDLE_GRACE_MS: queueGraceMs
+      QUEUE_IDLE_GRACE_MS: queueGraceMs,
+      QUIET_IDLE_SETTLE_MS: settleMs
     },
     local: {
       selectedModel: { providerID: 'mock', modelID: 'model' },
@@ -297,6 +298,83 @@ test('제한 시간 없음: 완료 이벤트를 놓쳐도 상태 확인에서 id
   await waitFor(() => complete(), 3000, 'message-complete');
   assert.equal(complete().error, undefined);
   assert.equal(complete().content, 'done text');
+});
+
+test('조용한 구간 확인이 idle을 본 뒤 마지막 청크가 늦게 와도 응답 끝이 잘리지 않는다', async (t) => {
+  // 상태 응답(idle)이 SSE의 마지막 delta보다 먼저 도착하는 경쟁: 유예 없이 끝내면 ' done'이 빠진다
+  const { server, bg, forSession, complete, done } = await setup({ timeoutMin: null, quietMs: 100, settleMs: 5000 });
+  t.after(done);
+  server.state.statusMap = { [SID]: { type: 'busy' } };
+  server.state.onPrompt = (req, res) => {
+    res.writeHead(204); res.end();
+    setTimeout(async () => {
+      startAnswering(server);
+      server.emit(ev.delta(SID, 'working...'));
+      await waitFor(() => forSession('message-chunk').length > 0, 5000, 'first chunk');
+      server.state.statusMap = {};                         // 서버는 이미 idle
+      const seen = server.state.statusRequests.length;
+      await waitFor(() => server.state.statusRequests.length > seen, 5000, 'idle status request');
+      await sleep(300);                                    // 상태 응답이 처리된 뒤에 마지막 이벤트가 도착한다
+      server.emit(ev.delta(SID, ' done'));
+    }, 20);
+  };
+
+  await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
+  await waitFor(() => complete(), 15000, 'message-complete');
+  assert.equal(complete().error, undefined);
+  assert.equal(complete().content, 'working... done', '유예 중 온 마지막 청크까지 받아야 한다');
+  assert.deepEqual(server.state.aborts, []);
+});
+
+test('조용한 구간 확인이 idle을 보면 유예 뒤에 완료 처리한다(그 사이 이벤트가 없을 때)', async (t) => {
+  const SETTLE = 600;
+  const { server, bg, forSession, complete, done } = await setup({ timeoutMin: null, quietMs: 100, settleMs: SETTLE });
+  t.after(done);
+  server.state.statusMap = { [SID]: { type: 'busy' } };
+  let idleAt = 0;
+  server.state.onPrompt = (req, res) => {
+    res.writeHead(204); res.end();
+    setTimeout(async () => {
+      startAnswering(server);
+      server.emit(ev.delta(SID, 'text'));
+      await waitFor(() => forSession('message-chunk').length > 0, 5000, 'chunk');
+      idleAt = Date.now();
+      server.state.statusMap = {};
+    }, 20);
+  };
+
+  await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
+  await waitFor(() => complete(), 15000, 'message-complete');
+  assert.equal(complete().content, 'text');
+  assert.equal(complete().error, undefined);
+  assert.ok(complete().at - idleAt >= SETTLE, `유예(${SETTLE}ms)보다 일찍 끝냈다: ${complete().at - idleAt}ms`);
+});
+
+test('유예 중에 사용자가 중단하면 뒤늦게 완료 처리하지 않는다', async (t) => {
+  const SETTLE = 800;
+  let seenBefore = -1;
+  const { server, bg, forSession, complete, done } = await setup({ timeoutMin: null, quietMs: 100, settleMs: SETTLE });
+  t.after(done);
+  server.state.statusMap = { [SID]: { type: 'busy' } };
+  server.state.onPrompt = (req, res) => {
+    res.writeHead(204); res.end();
+    setTimeout(async () => {
+      startAnswering(server);
+      server.emit(ev.delta(SID, 'text'));
+      await waitFor(() => forSession('message-chunk').length > 0, 5000, 'chunk');
+      server.state.statusMap = {};
+      seenBefore = server.state.statusRequests.length;
+    }, 20);
+  };
+
+  await bg.send({ action: 'send-message', sessionId: SID, message: 'hi' });
+  await waitFor(() => seenBefore >= 0 && server.state.statusRequests.length > seenBefore, 5000, 'idle status request');
+  await bg.send({ action: 'cancel-message', sessionId: SID });
+  const cancelledAt = Date.now();
+  await sleep(SETTLE * 2);
+  const late = bg.sent.filter((m) => m.sessionId === SID && m.at >= cancelledAt && m.action === 'message-complete');
+  assert.deepEqual(late, [], '중단한 뒤 유예 타이머가 완료를 보내면 안 된다');
+  assert.equal(complete(), undefined);
 });
 
 test('제한 시간 없음: 서버가 사라지면 상태 확인이 연속 실패한 뒤 오류로 끝낸다', async (t) => {
