@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.31.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.30.1...v2.31.0) (2026-12-29)
+
+
+### Features
+
+* JIRA 이슈 관계도와 다이어그램 [내보내기] 메뉴 추가 ([8af23b1](https://github.com/fantaXII/opencode_chrome_ext/commit/8af23b14964b96b5f31e060a79628e9f57d6c1de))
+
 ## [2.30.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.30.0...v2.30.1) (2026-12-28)
 
 
