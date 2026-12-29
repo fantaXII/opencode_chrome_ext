@@ -1,4 +1,4 @@
-// 확정된 응답의 슬라이드 캐러셀·크게 보기와 다이어그램 SVG/PNG 저장. 순수 함수는 viz-parse.js에 있다.
+// 확정된 응답의 슬라이드 캐러셀·크게 보기와 다이어그램 [내보내기] 메뉴(이미지 복사, SVG/PNG 저장). 순수 함수는 viz-parse.js에 있다.
 // 다이어그램 렌더·소독은 sidepanel.js의 Mermaid 위젯이 맡는다(여기서는 다시 그리지 않는다).
 (function (global) {
   const PNG_MAX_SIDE = 8192;
@@ -205,5 +205,109 @@
     }
   }
 
-  global.VizUI = { init, splitSlides, closeSlides, saveDiagram };
+  // ---- [내보내기] 메뉴 ----
+  async function copyImage(svg, background) {
+    try {
+      // ClipboardItem에 Promise를 넘겨야 PNG를 만드는 동안 사용자 동작(클릭)이 유지된다
+      const png = toPng(svg, background).then((r) => r.blob);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+      deps.toast(t('이미지를 복사했습니다.'));
+    } catch (e) {
+      console.warn('이미지 복사 실패:', e.message);
+      deps.toast(t('이미지를 복사하지 못했습니다. "PNG로 저장"을 사용하세요.'));
+    }
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      deps.toast(t('복사했습니다.'));
+    } catch {
+      deps.toast(t('복사 실패'));
+    }
+  }
+
+  let openMenu = null; // { menu, opener }
+
+  /** 열려 있으면 닫고 true. */
+  function closeExportMenu() {
+    if (!openMenu) return false;
+    const { menu, opener } = openMenu;
+    openMenu = null;
+    menu.remove();
+    opener.setAttribute('aria-expanded', 'false');
+    return true;
+  }
+
+  // 말풍선(overflow hidden)에 잘리지 않게 body에 고정 위치로 띄운다
+  function placeMenu() {
+    const { menu, opener } = openMenu;
+    const rect = opener.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8));
+    const below = rect.bottom + 4;
+    const top = below + menu.offsetHeight > window.innerHeight - 8 ? Math.max(8, rect.top - menu.offsetHeight - 4) : below;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  function showExportMenu(opener, items) {
+    closeExportMenu();
+    const menu = el('div', 'viz-export-menu');
+    menu.setAttribute('role', 'menu');
+    for (const [label, run] of items) {
+      const item = button(label, () => { closeExportMenu(); run(); });
+      item.setAttribute('role', 'menuitem');
+      menu.appendChild(item);
+    }
+    menu.addEventListener('click', (e) => e.stopPropagation());
+    document.body.appendChild(menu);
+    opener.setAttribute('aria-expanded', 'true');
+    openMenu = { menu, opener };
+    placeMenu();
+  }
+
+  // 바깥 클릭. 여는 버튼 자신은 그 버튼의 핸들러가 여닫는다
+  document.addEventListener('click', (e) => {
+    if (openMenu && !openMenu.menu.contains(e.target) && !openMenu.opener.contains(e.target)) closeExportMenu();
+  }, true);
+  // 응답 중 자동 스크롤에 메뉴가 닫히지 않게 따라 움직이고, 버튼이 사라졌으면 닫는다
+  const followOpener = () => {
+    if (!openMenu) return;
+    if (openMenu.opener.isConnected) placeMenu();
+    else closeExportMenu();
+  };
+  window.addEventListener('resize', followOpener);
+  document.addEventListener('scroll', followOpener, true);
+
+  /**
+   * @param {object} opts
+   * @param {() => SVGElement|null} opts.getSvg  화면에 그려진(소독된) SVG. 못 그렸으면 null
+   * @param {() => string} opts.getBackground
+   * @param {() => string} [opts.getCode]  "Mermaid 코드"
+   * @param {() => string} [opts.getText]  "텍스트로 복사"
+   */
+  function exportButton({ getSvg, getBackground, getCode, getText, className = 'mermaid-btn' }) {
+    const withSvg = (run) => () => {
+      const svg = getSvg();
+      if (svg) run(svg, getBackground());
+      else deps.toast(t('그려진 다이어그램이 없습니다.'));
+    };
+    const b = button(t('내보내기 ▾'), () => {}, { className });
+    b.setAttribute('aria-haspopup', 'true');
+    b.setAttribute('aria-expanded', 'false');
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (openMenu?.opener === b) { closeExportMenu(); return; }
+      showExportMenu(b, [
+        [t('이미지 복사'), withSvg((svg, bg) => copyImage(svg, bg))],
+        [t('PNG로 저장'), withSvg((svg, bg) => saveDiagram(svg, 'png', bg))],
+        [t('SVG로 저장'), withSvg((svg, bg) => saveDiagram(svg, 'svg', bg))],
+        ...(getText ? [[t('텍스트로 복사'), () => copyText(getText())]] : []),
+        ...(getCode ? [[t('Mermaid 코드'), () => copyText(getCode())]] : []),
+      ]);
+    });
+    return b;
+  }
+
+  global.VizUI = { init, splitSlides, closeSlides, saveDiagram, exportButton, closeExportMenu };
 })(window);

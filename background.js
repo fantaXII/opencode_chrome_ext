@@ -17,6 +17,7 @@ import { QUICK_ACTION_LIMITS, normalizeQuickActions, upsertQuickAction, removeQu
 import { createPasswordStore, createServerFetch, probeV2 } from './lib/opencode-api.mjs';
 import { createV2EventAdapter, v2ActiveToStatusMap, flattenV2History, v2FallbackFromMessages, v2PermissionToAsk, v2FormToAsk, v2FormAnswer, v2List, v2ModelsToProviders, v2DefaultModel, v2AgentsToV1, v2CommandsToV1, v2McpToV1, v2SessionToV1, v2ContextUsageToHud, v2UsageLimitsToHud, v1MessagesToHudContext } from './lib/opencode-v2.mjs';
 import { extractMermaidFromTool } from './lib/mermaid-extract.mjs';
+import { parseIssueKeyFromUrl, isIssueKey, buildJiraGraph, hasRelations, JIRA_MAX_ISSUES } from './lib/jira-graph.mjs';
 
 // 응답 대기 중 SW가 30초 idle로 종료되면 SSE 스트림·타임아웃이 함께 사라져 UI가 멈춘다.
 // → 대기 중에는 주기적으로 확장 API를 호출해 종료를 막고, 그래도 죽으면 재시작 시 복구한다.
@@ -54,6 +55,10 @@ const PAGE_BODY_MIN_CHARS = 200;            // 이보다 짧으면 본문을 읽
 // ============================================
 // 디버그 로거 (chrome.storage.local 원형버퍼)
 // ============================================
+
+const JIRA_TIMEOUT_MS = 20000;              // JIRA 관계 조회 전체(탭 안의 모든 요청)
+const JIRA_MAX_REQUESTS = 30;
+const JIRA_BATCH_KEYS = 20;                  // 묶음 조회 한 번의 키 수(GET URL 길이 제한)
 
 const DEBUG_LOG_KEY = 'debugLogs';
 const MAX_DEBUG_ENTRIES = 500;
@@ -129,6 +134,35 @@ function addSessionNotice(sessionId, afterId, text) {
   list.push({ afterId: afterId || null, text, at: Date.now() });
   sessionNotices.set(sessionId, list.slice(-MAX_NOTICES_PER_SESSION));
   persistNotices();
+}
+
+// JIRA 관계도. 서버 대화 기록에 없으므로 오류 안내처럼 보관했다가 get-session-history가 함께 돌려준다.
+// 항목: { id, sessionId, afterId, atStart, graph }. 배열 순서가 갱신 순서(뒤가 최신)라 상한을 넘으면 앞부터 버린다.
+const JIRA_GRAPHS_KEY = 'jiraGraphs';
+const MAX_GRAPHS_PER_SESSION = 5;
+const MAX_GRAPHS_TOTAL = 30;
+const JIRA_FIELDS_KEY = 'jiraFieldCache';    // base → 에픽·상위 필드 id
+let jiraGraphs = [];
+const jiraGraphsLoaded = chrome.storage.session.get(JIRA_GRAPHS_KEY).then((data) => {
+  if (Array.isArray(data?.[JIRA_GRAPHS_KEY])) jiraGraphs = data[JIRA_GRAPHS_KEY];
+}).catch(() => {});
+const jiraInFlight = new Set();              // 조회 중인 sessionId
+
+async function storeJiraGraph(entry) {
+  await jiraGraphsLoaded;
+  jiraGraphs = jiraGraphs.filter((g) => g.id !== entry.id);
+  jiraGraphs.push(entry);
+  const mine = jiraGraphs.filter((g) => g.sessionId === entry.sessionId);
+  const drop = new Set(mine.slice(0, Math.max(0, mine.length - MAX_GRAPHS_PER_SESSION)));
+  jiraGraphs = jiraGraphs.filter((g) => !drop.has(g)).slice(-MAX_GRAPHS_TOTAL);
+  await chrome.storage.session.set({ [JIRA_GRAPHS_KEY]: jiraGraphs }).catch((e) => {
+    debugLog('WARN', `jira graph not persisted - ${e.message}`);
+  });
+}
+
+async function jiraGraphsOf(sessionId) {
+  await jiraGraphsLoaded;
+  return jiraGraphs.filter((g) => g.sessionId === sessionId);
 }
 
 // SW 재시작 시 탭/세션 상태를 storage.session에서 복원
@@ -1702,6 +1736,246 @@ async function readPageContent(tabId) {
   return injection.result;
 }
 
+// ============================================
+// JIRA 이슈 관계 조회 (설계: docs/visualize_jira_markmap_plan.md §3)
+// ============================================
+
+// 탭 안에서 실행되는 함수 — 바깥 스코프를 참조할 수 없다(executeScript가 직렬화해 주입).
+// 열린 JIRA 탭의 로그인을 그대로 쓰고 GET만 보낸다. 결과의 정리·그래프화는 lib/jira-graph.mjs가 한다.
+async function fetchJiraInTab(startKey, limits, fieldCache) {
+  const KEY_RE = /^[A-Z][A-Z0-9_]*-\d+$/;
+  if (!document.querySelector('meta[name^="ajs-"]')) return { ok: false, reason: 'not-jira' };
+
+  const meta = document.querySelector('meta[name="ajs-context-path"]')?.getAttribute('content');
+  let context = typeof meta === 'string' ? meta : (location.pathname.match(/^(.*?)\/(?:browse|projects)\//)?.[1] || '');
+  context = context.replace(/\/+$/, '');
+  // origin 뒤에 붙였을 때 다른 호스트가 되는 값(@host, //host 등)은 쓰지 않는다
+  if (context && !/^(\/[A-Za-z0-9._~-]+)+$/.test(context)) context = '';
+  const base = location.origin + context;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), limits.timeoutMs);
+  let requests = 0;
+  let partial = null; // 시작 이슈를 읽은 뒤의 실패: 'timeout' | 'budget' | 'auth' | 'http'
+
+  const get = async (path) => {
+    if (controller.signal.aborted) return { error: 'timeout' };
+    if (requests >= limits.maxRequests) return { error: 'budget' };
+    requests++;
+    try {
+      const res = await fetch(base + path, { method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal });
+      if (res.status === 401 || res.status === 403 || res.redirected) return { error: 'auth', status: res.status };
+      if (res.status === 404) return { error: 'not-found', status: 404 };
+      if (!res.ok) return { error: 'http', status: res.status };
+      // JSON이 아닌 200은 SSO 로그인 화면으로 본다
+      if (!/json/i.test(res.headers.get('content-type') || '')) return { error: 'auth', status: res.status };
+      return { body: await res.json() };
+    } catch (e) {
+      // SSO가 다른 도메인이면 리다이렉트가 CORS로 막혀 예외가 난다
+      return { error: controller.signal.aborted ? 'timeout' : 'auth' };
+    }
+  };
+
+  try {
+    let fieldIds = fieldCache?.[base];
+    if (!fieldIds) {
+      const res = await get('/rest/api/2/field');
+      if (res.error === 'auth' || res.error === 'timeout') return { ok: false, reason: res.error };
+      if (Array.isArray(res.body)) {
+        const find = (type, name) => {
+          const hit = res.body.find((f) => String(f?.schema?.custom || '').endsWith(type))
+            || res.body.find((f) => name.test(f?.name || ''));
+          return /^customfield_\d+$/.test(hit?.id || '') ? hit.id : null;
+        };
+        fieldIds = {
+          epicLink: find(':gh-epic-link', /^epic link$/i),
+          epicName: find(':gh-epic-label', /^epic name$/i),
+          parentLink: find(':jpo-custom-field-parent', /^parent link$/i),
+        };
+      }
+    }
+    const ids = fieldIds || {};
+    const wanted = ['summary', 'status', 'issuetype', 'priority', 'issuelinks', 'subtasks', 'parent',
+      ids.epicLink, ids.epicName, ids.parentLink].filter(Boolean);
+    const fields = wanted.join(',');
+    const pick = (raw) => ({
+      key: raw.key,
+      fields: Object.fromEntries(wanted.filter((n) => raw.fields?.[n] != null).map((n) => [n, raw.fields[n]])),
+    });
+
+    const issues = new Map();
+    const unseen = [];
+    const fieldKey = (v) => (typeof v === 'string' ? v : v?.key || v?.data?.key);
+    // lib/jira-graph.mjs relationsOf와 같은 순서. [키, 요약이 딸려 왔는지]
+    const neighbors = (raw) => {
+      const f = raw.fields;
+      const out = [];
+      const add = (key, brief) => { if (KEY_RE.test(key || '') && key !== raw.key) out.push([key, !!brief?.fields]); };
+      for (const l of Array.isArray(f.issuelinks) ? f.issuelinks : []) {
+        const other = l?.outwardIssue || l?.inwardIssue;
+        add(other?.key, other);
+      }
+      for (const s of Array.isArray(f.subtasks) ? f.subtasks : []) add(s?.key, s);
+      add(f.parent?.key, f.parent);
+      for (const id of [ids.epicLink, ids.parentLink]) if (id) add(fieldKey(f[id]), null);
+      return out;
+    };
+
+    const first = await get(`/rest/api/2/issue/${startKey}?fields=${fields}`);
+    if (first.error) return { ok: false, reason: first.error, status: first.status };
+    if (!first.body?.fields) return { ok: false, reason: 'http' };
+    const start = pick({ ...first.body, key: startKey });
+    issues.set(startKey, start);
+
+    const fail = (error) => { if (error !== 'not-found' && !partial) partial = error; };
+    const single = async (key) => {
+      const res = await get(`/rest/api/2/issue/${key}?fields=${fields}`);
+      if (res.body?.fields) issues.set(key, pick({ ...res.body, key }));
+      else if (res.error === 'not-found') unseen.push(key);
+      else fail(res.error);
+    };
+    const batch = async (keys) => {
+      for (let i = 0; i < keys.length; i += limits.batchKeys) {
+        const chunk = keys.slice(i, i + limits.batchKeys);
+        const jql = encodeURIComponent(`key in (${chunk.map((k) => `"${k}"`).join(',')})`);
+        const res = await get(`/rest/api/2/search?jql=${jql}&fields=${fields}&maxResults=50&validateQuery=false`);
+        if (res.error === 'http' && res.status === 400) {
+          // 권한 없는 이슈가 섞이면 400을 주는 설정 — 하나씩, 동시 4개까지
+          const queue = [...chunk];
+          await Promise.all(Array.from({ length: 4 }, async () => {
+            while (queue.length) await single(queue.shift());
+          }));
+        } else if (res.error) {
+          fail(res.error);
+        } else {
+          for (const raw of res.body?.issues || []) if (raw?.fields && chunk.includes(raw.key)) issues.set(raw.key, pick(raw));
+          unseen.push(...chunk.filter((k) => !issues.has(k)));
+        }
+      }
+    };
+
+    // 시작 이슈가 에픽이면 하위 이슈도 읽는다
+    const epicChildren = [];
+    let epicMore = 0;
+    const isEpic = /^(epic|에픽)$/i.test(start.fields.issuetype?.name || '') || !!(ids.epicName && start.fields[ids.epicName]);
+    if (isEpic && ids.epicLink) {
+      const jql = encodeURIComponent(`cf[${ids.epicLink.replace(/\D/g, '')}] = "${startKey}"`);
+      const res = await get(`/rest/api/2/search?jql=${jql}&fields=${fields}&maxResults=${limits.maxIssues}&validateQuery=false`);
+      if (res.error) fail(res.error);
+      for (const raw of res.body?.issues || []) {
+        if (!raw?.fields || !KEY_RE.test(raw.key) || raw.key === startKey) continue;
+        issues.set(raw.key, pick(raw));
+        epicChildren.push(pick(raw));
+      }
+      epicMore = Math.max(0, (Number(res.body?.total) || 0) - (res.body?.issues?.length || 0));
+    }
+
+    // 1단계: 상한 안의 이웃만 읽는다
+    const seen = new Set([startKey]);
+    const take = (keys) => keys.filter(([key]) => {
+      if (seen.has(key) || seen.size >= limits.maxIssues) return false;
+      seen.add(key);
+      return true;
+    });
+    const level1 = take([...neighbors(start), ...epicChildren.map((c) => [c.key, true])]);
+    await batch(level1.map(([key]) => key).filter((key) => !issues.has(key)));
+
+    // 2단계: 펼치지 않는다. 요약이 딸려 오지 않은 것(에픽·상위 키만 있는 것)만 더 읽는다
+    const hasBrief = new Map();
+    const next = [];
+    for (const [key] of level1) {
+      if (!issues.has(key)) continue;
+      for (const [other, brief] of neighbors(issues.get(key))) {
+        next.push([other, brief]);
+        if (brief) hasBrief.set(other, true);
+      }
+    }
+    await batch(take(next).map(([key]) => key).filter((key) => !hasBrief.has(key) && !issues.has(key)));
+
+    return {
+      ok: true, key: startKey, base, fieldIds: ids, fieldsFound: !!fieldIds,
+      issues: [...issues.values()], epicChildren, epicMore, unseen, partial,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 마지막 메시지 id(관계도를 다시 그릴 위치). 서버에서 못 읽으면 null. */
+async function lastMessagePosition(sessionId) {
+  let timer;
+  const history = await Promise.race([
+    getSessionHistory(sessionId),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(null), 3000); }),
+  ]);
+  clearTimeout(timer);
+  if (!history?.success) return { afterId: null, atStart: false };
+  const last = history.messages.at(-1);
+  return { afterId: last?.id || null, atStart: !last };
+}
+
+/**
+ * 탭의 JIRA에서 관계를 읽어 그래프를 만들고 세션에 보관한다.
+ * replaceId가 있으면(↻) 그 항목의 이슈를 다시 읽어 같은 자리의 것을 바꾼다. opencode 서버와 AI에는 보내지 않는다.
+ * @returns {{ success: true, entry } | { success: false, reason: string }}
+ */
+async function getJiraGraph({ tabId, sessionId, url, replaceId = null }) {
+  if (tabId == null || !sessionId) return { success: false, reason: 'inject' };
+  await jiraGraphsLoaded;
+  const previous = replaceId ? jiraGraphs.find((g) => g.id === replaceId && g.sessionId === sessionId) : null;
+  if (replaceId && !previous) return { success: false, reason: 'gone' };
+  let key;
+  if (previous) {
+    key = previous.graph.key;
+    let same = false;
+    try { same = new URL(url).origin === new URL(previous.graph.base).origin; } catch { /* 아래에서 거절 */ }
+    if (!same) return { success: false, reason: 'other-site' };
+  } else {
+    key = parseIssueKeyFromUrl(url);
+  }
+  if (!isIssueKey(key)) return { success: false, reason: 'not-jira' };
+  if (jiraInFlight.has(sessionId)) return { success: false, reason: 'busy' };
+  jiraInFlight.add(sessionId);
+  try {
+    const position = previous ? null : lastMessagePosition(sessionId);
+    const cache = (await chrome.storage.session.get(JIRA_FIELDS_KEY).catch(() => ({})))?.[JIRA_FIELDS_KEY] || {};
+    let data;
+    try {
+      const [injection] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: fetchJiraInTab,
+        args: [key, { timeoutMs: JIRA_TIMEOUT_MS, maxRequests: JIRA_MAX_REQUESTS, maxIssues: JIRA_MAX_ISSUES, batchKeys: JIRA_BATCH_KEYS }, cache],
+      });
+      data = injection?.result;
+    } catch (e) {
+      debugLog('WARN', `jira: inject failed - ${e.message}`);
+      return { success: false, reason: 'inject' };
+    }
+    if (!data?.ok) {
+      const reason = data?.reason || 'inject';
+      if (reason !== 'not-jira') debugLog('WARN', `jira: ${key} failed - ${reason}${data?.status ? ` (${data.status})` : ''}`);
+      return { success: false, reason };
+    }
+    if (data.fieldsFound) {
+      await chrome.storage.session.set({ [JIRA_FIELDS_KEY]: { ...cache, [data.base]: data.fieldIds } }).catch(() => {});
+    }
+    const graph = buildJiraGraph(data);
+    debugLog('INFO', `jira: ${key} - issues=${graph.nodes.length}, edges=${graph.edges.length}, more=${graph.more}, partial=${graph.partial || 'no'}`);
+    // 관계를 다 못 읽어 비어 있는 것은 "관계 없음"이 아니라 실패다
+    if (!hasRelations(graph)) return { success: false, reason: graph.partial || 'no-relations' };
+    const entry = previous
+      ? { ...previous, graph }
+      : { id: generateUUID(), sessionId, ...(await position), graph };
+    await storeJiraGraph(entry);
+    return { success: true, entry };
+  } catch (e) {
+    debugLog('ERROR', `jira: ${key} failed - ${e.message}`);
+    return { success: false, reason: 'http' };
+  } finally {
+    jiraInFlight.delete(sessionId);
+  }
+}
+
 /**
  * 현재 탭 정보를 가져오기
  * @param {{ forPrompt?: boolean, sessionId?: string, readPage?: boolean }} opts
@@ -2010,7 +2284,7 @@ async function getSessionHistory(sessionId) {
       if (!v2.ok) return { success: false, messages: [], error: v2.error };
       const ctrl = eventSources.get(sessionId);
       const stream = ctrl && !ctrl.signal.aborted && ctrl.snapshot ? ctrl.snapshot() : null;
-      return { success: true, messages: flattenV2History(v2.messages), notices: sessionNotices.get(sessionId) || [], stream };
+      return { success: true, messages: flattenV2History(v2.messages), notices: sessionNotices.get(sessionId) || [], jiraGraphs: await jiraGraphsOf(sessionId), stream };
     }
     const res = await ocFetch(`http://127.0.0.1:${session.port}/session/${sessionId}/message`);
     if (!res.ok) return { success: false, messages: [], error: `status ${res.status}` };
@@ -2045,10 +2319,12 @@ async function getSessionHistory(sessionId) {
         };
       });
 
+    const graphs = await jiraGraphsOf(sessionId);
+
     // 진행 중인 응답이 있으면 사이드패널이 이어 그릴 수 있게 상태를 함께 준다(기록을 읽은 뒤에 찍어 더 최신이다).
     const ctrl = eventSources.get(sessionId);
     const stream = ctrl && !ctrl.signal.aborted && ctrl.snapshot ? ctrl.snapshot() : null;
-    return { success: true, messages, notices: sessionNotices.get(sessionId) || [], stream };
+    return { success: true, messages, notices: sessionNotices.get(sessionId) || [], jiraGraphs: graphs, stream };
   } catch (e) {
     debugLog('ERROR', `getSessionHistory: failed - sessionId=${sessionId}, error=${e.message}`);
     return { success: false, messages: [], error: e.message };
@@ -3428,6 +3704,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             debugLog('INFO', `get-tab-session: recreated - reason=${reason}, tabId=${tabId}, oldSessionId=${existingId || 'none'}, newSessionId=${newId}`);
             sendResponse({ success: true, sessionId: newId, isNew: true });
           }
+          break;
+        }
+
+        case 'get-jira-graph': {
+          sendResponse(await getJiraGraph(message));
           break;
         }
 

@@ -3438,3 +3438,97 @@ button, select, input, textarea {
 .message.bot-message:has(.viz-slides) { align-self: stretch; }
 .message.bot-message > .message-content:has(.viz-slides) { flex: 1; }
 .message-blocks .text-block:has(.viz-slides) { align-self: stretch; }
+
+/* ---- [내보내기] 메뉴 ---- 확대 모달(1000) 아래, 슬라이드 크게 보기(900) 위 */
+.viz-export-menu {
+  position: fixed;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  min-width: 140px;
+  padding: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+.viz-export-menu button {
+  background: transparent;
+  border: 0;
+  color: var(--text-primary);
+  text-align: left;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.viz-export-menu button:hover,
+.viz-export-menu button:focus-visible { background: var(--bg-tertiary); }
+
+/* ---- JIRA 이슈 관계도 ---- */
+.message.jira-card {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  background: var(--bg-secondary);
+  overflow: hidden;
+}
+.jira-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 8px 10px 4px; }
+.jira-title { font-size: 12.5px; font-weight: 600; }
+.jira-count,
+.jira-note { font-size: 11px; color: var(--text-secondary); }
+.jira-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 8px 6px; border-bottom: 1px solid var(--border); }
+.jira-tab[aria-pressed="true"] { color: var(--text-primary); border-color: var(--accent); }
+.jira-viewport.hidden,
+.jira-list.hidden { display: none; }
+.jira-viewport g.node { cursor: pointer; }
+#mermaid-modal-canvas g.node[id*="flowchart-n"] { cursor: pointer; }
+.jira-list { display: flex; flex-direction: column; padding: 4px 6px; max-height: 420px; overflow-y: auto; }
+.jira-section { font-size: 11px; color: var(--text-secondary); padding: 6px 4px 2px; }
+.jira-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  flex-shrink: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  padding: 4px;
+  cursor: pointer;
+}
+.jira-row:hover { background: var(--bg-tertiary); }
+.jira-key { font-family: var(--font-mono); font-size: 11.5px; flex-shrink: 0; }
+.jira-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jira-status { flex-shrink: 0; font-size: 10.5px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--border); }
+.jira-status.indeterminate { background: #fff3bf; color: #3d2f00; border-color: #c99700; }
+.jira-status.done { background: #d3f9d8; color: #14401f; border-color: #2b8a3e; }
+.jira-note { padding: 2px 10px; }
+.jira-blocking { font-size: 11.5px; padding: 6px 10px 8px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.message.jira-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  align-self: stretch;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.jira-notice-btn {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.jira-notice-btn:hover { border-color: var(--accent); }

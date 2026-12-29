@@ -1244,7 +1244,10 @@ I18N.ready.then(function() {
       const messages = (res.success && res.messages) || [];
       const notices = (res.success && res.notices) || [];
       const stream = (res.success && res.stream) || null;
-      if (messages.length === 0 && notices.length === 0 && !stream) {
+      const jiraGraphs = (res.success && res.jiraGraphs) || [];
+      if (jiraGraphs.length > 0) await JiraUI.ready;
+      if (myToken !== reinitToken || tab.id !== currentTabId) return;
+      if (messages.length === 0 && notices.length === 0 && jiraGraphs.length === 0 && !stream) {
         if (tab.title) addPageContextMessage(tab.title, tab.url);
         return;
       }
@@ -1261,6 +1264,27 @@ I18N.ready.then(function() {
           trailingNotices.push(n);
         }
       }
+
+      // JIRA 관계도는 만든 때의 마지막 메시지 뒤에 둔다. 빈 대화에서 만든 것은 맨 앞, 위치를 모르면 맨 끝.
+      const graphsAfter = new Map();
+      const trailingGraphs = [];
+      const addCard = (entry) => {
+        try {
+          messagesContainer.appendChild(JiraUI.createCard(entry));
+        } catch (e) {
+          console.warn('JIRA 관계도 복원 실패:', e.message);
+        }
+      };
+      for (const g of jiraGraphs) {
+        if (g.atStart) addCard(g);
+        else if (g.afterId && knownIds.has(g.afterId)) {
+          if (!graphsAfter.has(g.afterId)) graphsAfter.set(g.afterId, []);
+          graphsAfter.get(g.afterId).push(g);
+        } else {
+          trailingGraphs.push(g);
+        }
+      }
+      if (jiraGraphs.length > 0) collapsePageBar();
 
       // 진행 중인 턴 = 응답 중인 user 메시지(turnParentId). 아직 응답이 시작되기 전이면 마지막 user 메시지.
       const turnId = stream
@@ -1291,8 +1315,11 @@ I18N.ready.then(function() {
           }
         }
         for (const n of noticesAfter.get(m.id) || []) addErrorMessage(t(n.text));
+        for (const g of graphsAfter.get(m.id) || []) addCard(g);
       }
       for (const n of trailingNotices) addErrorMessage(t(n.text));
+      for (const g of trailingGraphs) addCard(g);
+      if (jiraGraphs.length > 0) scrollToBottom();
 
       if (stream && myToken === reinitToken && tab.id === currentTabId) {
         // 이 턴 이후에 들어온 user 메시지 중 마지막 queuedOutstanding개는 아직 처리되지 않은 대기 메시지다
@@ -1352,11 +1379,10 @@ I18N.ready.then(function() {
 - 시간 순서·연혁 → timeline
 - 수치 추이·항목별 비교 → xychart-beta, 전체 대비 비율 → pie
 - 두 기준으로 항목 평가 → quadrantChart
-- 위 중 하나로 담기 어렵거나, 내용이 길어 다룰 관점이 3개 이상이면 → 슬라이드
+- 위 중 하나로 담기 어렵거나, 내용이 길어 다룰 관점이 여러 개면 → mindmap
 
 ## 2. 출력 형식
 - 다이어그램: 한두 문장 설명 뒤에 \`\`\`mermaid 코드 블록 하나.
-- 슬라이드: 맨 앞 줄에 <!-- slides -->, 맨 뒤 줄에 <!-- /slides -->를 쓰고(코드 블록으로 감싸지 않습니다), 그 사이에서 슬라이드를 --- 줄로 나눕니다(3~8장). 각 슬라이드는 "# 제목" 한 줄로 시작하고(제목 줄이 슬라이드의 시작입니다) 불릿 3~5개 또는 \`\`\`mermaid 블록 하나를 담습니다. 마지막 슬라이드는 요약입니다.
 - 위 외의 형식(HTML, SVG, 이미지)은 쓰지 않습니다.
 
 ## 3. Mermaid 문법 — 이 규칙대로만 쓰세요 (어기면 그려지지 않습니다)
@@ -1426,11 +1452,10 @@ quadrantChart
 - Chronology or history → timeline
 - Numeric trends or comparison of items → xychart-beta; shares of a whole → pie
 - Rating items on two criteria → quadrantChart
-- Hard to fit in one of the above, or long content with 3 or more viewpoints → slides
+- Hard to fit in one of the above, or long content with several viewpoints → mindmap
 
 ## 2. Output format
 - Diagram: one or two sentences, then exactly one \`\`\`mermaid code block.
-- Slides: put <!-- slides --> on the first line and <!-- /slides --> on the last line (do not wrap them in a code block). Separate slides with --- lines (3 to 8 slides). Each slide starts with one "# Title" line (the title line is the start of the slide) and holds 3 to 5 bullets or one \`\`\`mermaid block. The last slide is a summary.
 - Do not use any other format (HTML, SVG, images).
 
 ## 3. Mermaid syntax — follow these rules exactly, otherwise nothing is drawn
@@ -1497,7 +1522,7 @@ quadrantChart
     summary: { label: '📄 요약', prompt: '이 페이지의 내용을 요약해 주세요.' },
     keypoints: { label: '💡 핵심 3줄', prompt: '이 페이지의 핵심을 3줄로 정리해 주세요.' },
     translate: { label: '🌐 번역', prompt: '이 페이지의 본문을 한국어로 번역해 주세요.' },
-    visualize: { label: '📊 시각화', tooltip: '현재 페이지를 다이어그램이나 슬라이드로 시각화합니다.', prompt: VISUALIZE_PROMPT }
+    visualize: { label: '📊 시각화', tooltip: '현재 페이지를 다이어그램으로 시각화합니다. JIRA 이슈에서는 이슈 관계도를 그립니다.', prompt: VISUALIZE_PROMPT }
   };
 
   function pageHostOf(url) {
@@ -1534,7 +1559,7 @@ quadrantChart
       const def = BUILTIN_QUICK_ACTIONS[action.id];
       if (!def) return null;
       const prompt = typeof def.prompt === 'string' ? t(def.prompt) : def.prompt[I18N.getLang()];
-      return { label: t(def.label), prompt, tooltip: def.tooltip ? t(def.tooltip) : prompt, readPage: true };
+      return { label: t(def.label), prompt, tooltip: def.tooltip ? t(def.tooltip) : prompt, readPage: true, visualize: action.id === 'visualize' };
     }
     const chars = [...action.prompt];
     const tooltip = chars.length > TITLE_PROMPT_CHARS ? `${chars.slice(0, TITLE_PROMPT_CHARS).join('')}…` : action.prompt;
@@ -1708,6 +1733,10 @@ quadrantChart
 
   function runQuickAction(view, url) {
     if (!canSendPreset()) return;
+    if (view.visualize && JiraUI.issueKeyOf(url)) {
+      runJiraVisualize(view, url);
+      return;
+    }
     collapsePageBar(); // 누르면 바로 접는다(겹쳐 뜬 상태든 첫 화면이든)
     const granted = view.readPage ? requestPageAccess(url) : Promise.resolve(false);
     granted.then((ok) => {
@@ -1730,6 +1759,130 @@ quadrantChart
     const el = addUserMessage(text);
     await startPrompt(text, { readPage, skipPageContext, userEl: el });
     return true;
+  }
+
+  // ---- JIRA 이슈 관계도 ([📊 시각화]가 JIRA 이슈 주소에서 눌렸을 때) ----
+  // 조회·보관은 background(get-jira-graph), 카드는 jira-ui.js. 클릭 때의 탭·세션과 달라졌으면 그리지도 AI로 보내지도 않는다.
+  const JIRA_FAILURE_TEXT = {
+    auth: 'JIRA 로그인 만료 또는 네트워크 오류',
+    timeout: '시간 초과',
+    'not-found': '이슈를 찾을 수 없음',
+    inject: '페이지를 읽을 수 없음',
+    http: 'JIRA 오류',
+    budget: '요청 상한 초과',
+  };
+  const jiraLoading = new Set(); // 조회 중인 sessionId(겹친 클릭은 무시)
+
+  function runJiraVisualize(view, url) {
+    if (isLoading) {
+      showToast(t('응답이 끝난 뒤 다시 시도하세요.'));
+      return;
+    }
+    collapsePageBar();
+    const target = { view, url, tabId: currentTabId, sessionId: currentSessionId };
+    // permissions.request는 사용자 제스처 안에서 await 전에 불러야 한다
+    requestPageAccess(url).then((granted) => visualizeJira(target, granted));
+  }
+
+  const sameSession = (target) => currentTabId === target.tabId && currentSessionId === target.sessionId;
+
+  // 이 패널이 그 세션을 보여 주고, 브라우저도 그 탭의 같은 이슈를 보고 있는지(AI로 본문을 보내기 전 확인)
+  async function stillOnIssue(target) {
+    if (!sameSession(target)) return false;
+    try {
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      return active?.id === target.tabId && JiraUI.issueKeyOf(active.url) === JiraUI.issueKeyOf(target.url) && sameSession(target);
+    } catch {
+      return false;
+    }
+  }
+
+  function appendJiraElement(node) {
+    messagesContainer.querySelector('.welcome-section')?.remove();
+    if (isLoading) splitActiveMessage(); // 그 사이 시작한 응답은 카드 아래 새 말풍선에 이어 그린다
+    messagesContainer.appendChild(node);
+    if (isLoading) addTypingIndicator();
+    scrollToBottom();
+  }
+
+  async function visualizeJira(target, granted) {
+    if (!sameSession(target)) return;
+    if (!granted) {
+      const note = JiraUI.createNotice(t('JIRA 페이지를 읽을 권한이 허용되지 않았습니다.'), {
+        label: t('권한 다시 요청'),
+        run: () => { note.remove(); runJiraVisualize(target.view, target.url); },
+      });
+      appendJiraElement(note);
+      return;
+    }
+    const { tabId, sessionId, url, view } = target;
+    if (jiraLoading.has(sessionId)) return;
+    jiraLoading.add(sessionId);
+    const loading = JiraUI.createNotice(t('JIRA 이슈 관계를 읽는 중…'));
+    appendJiraElement(loading);
+    let res;
+    try {
+      res = await sendMessageToBackground('get-jira-graph', { tabId, sessionId, url });
+    } catch (e) {
+      console.warn('get-jira-graph 실패:', e.message);
+      res = { success: false, reason: 'inject' };
+    } finally {
+      jiraLoading.delete(sessionId);
+      loading.remove();
+    }
+    if (!sameSession(target)) return; // 결과는 그 세션에 보관돼 있다
+    if (res.success) {
+      // 조회 중 탭을 다녀와 기록을 다시 그렸으면 이미 있을 수 있다
+      messagesContainer.querySelector(`.jira-card[data-jira-id="${CSS.escape(res.entry.id)}"]`)?.remove();
+      appendJiraElement(JiraUI.createCard(res.entry));
+      return;
+    }
+    if (res.reason === 'busy' || !(await stillOnIssue(target))) return;
+    if (res.reason !== 'not-jira') {
+      const text = res.reason === 'no-relations'
+        ? t('연결된 이슈가 없어 이슈 내용을 정리합니다.')
+        : `⚠ ${t('연결된 이슈를 읽지 못해 이슈 내용을 정리합니다.')} (${t(JIRA_FAILURE_TEXT[res.reason] || 'JIRA 오류')})`;
+      const retry = res.reason === 'no-relations' ? null : {
+        label: t('관계도 다시 시도'),
+        run: async () => {
+          if (await stillOnIssue(target)) runJiraVisualize(view, url);
+          else showToast(t('이 이슈를 연 탭에서 다시 시도하세요.'));
+        },
+      };
+      appendJiraElement(JiraUI.createNotice(text, retry));
+    }
+    await sendPresetPrompt(view.prompt, { readPage: true });
+  }
+
+  // ↻: 같은 항목을 다시 읽어 바꾼다. 실패하면 있던 카드를 그대로 둔다(AI로 보내지 않는다).
+  function refreshJiraCard(card, entry, button) {
+    const tabId = currentTabId;
+    const sessionId = currentSessionId;
+    const url = currentPageUrl;
+    button.disabled = true;
+    requestPageAccess(entry.graph.base).then(async (granted) => {
+      let res = { success: false, reason: 'denied' };
+      if (granted) {
+        try {
+          res = await sendMessageToBackground('get-jira-graph', { tabId, sessionId, url, replaceId: entry.id });
+        } catch {
+          res = { success: false, reason: 'inject' };
+        }
+      }
+      button.disabled = false;
+      if (currentSessionId !== sessionId || !card.isConnected) return;
+      if (res.success) {
+        card.replaceWith(JiraUI.createCard(res.entry));
+        return;
+      }
+      const reason = {
+        denied: 'JIRA 페이지를 읽을 권한이 허용되지 않았습니다.',
+        'other-site': '이 JIRA의 페이지를 연 탭에서 새로고침하세요.',
+        'not-jira': '이 JIRA의 페이지를 연 탭에서 새로고침하세요.',
+        'no-relations': '연결된 이슈가 없습니다.',
+      }[res.reason];
+      showToast(reason ? t(reason) : `${t('새로고침하지 못했습니다.')} (${t(JIRA_FAILURE_TEXT[res.reason] || 'JIRA 오류')})`);
+    });
   }
 
   // 사용자 말풍선 아래에 "페이지 본문 포함" 등 브라우저 읽기 결과를 표시한다.
@@ -4163,6 +4316,7 @@ quadrantChart
   // 대화를 비우고 새로 그릴 때. 남아 있던 "멈춤" 상태가 새 대화의 자동 스크롤을 막지 않게 한다.
   function resetScrollFollow() {
     VizUI.closeSlides(); // 대화를 비우면 열어 둔 슬라이드 크게 보기도 닫는다
+    VizUI.closeExportMenu();
     lastScrollTop = 0;
     setFollowBottom(true);
   }
@@ -5298,8 +5452,13 @@ quadrantChart
     if (next) { mermaidModalZoom = next; applyMermaidModalZoom(); }
   }
 
-  function openMermaidModal(svgHtml, source, title, background) {
+  // onNodeClick: JIRA 관계도에서 노드를 누르면 이슈를 연다. SVG는 문자열로 복사돼 이벤트가 없으므로 캔버스에서 위임한다.
+  let mermaidModalNodeClick = null;
+  mermaidModalCanvas?.addEventListener('click', (e) => mermaidModalNodeClick?.(e.target, mermaidModalCanvas));
+
+  function openMermaidModal(svgHtml, source, title, background, onNodeClick = null) {
     if (!mermaidModal || !mermaidModalCanvas || !svgHtml) return;
+    mermaidModalNodeClick = onNodeClick;
     mermaidModalBg = background || '#ffffff';
     mermaidModalSource = source || '';
     mermaidModalTitle.textContent = title || 'mermaid';
@@ -5348,11 +5507,11 @@ quadrantChart
       setTimeout(() => { mermaidModalCopyBtn.textContent = t('복사'); }, 1500);
     }
   });
-  // Esc는 맨 위 층 하나만 닫는다(확대 모달 → 슬라이드 크게 보기 → 그 아래 메뉴). 다른 핸들러보다 먼저(capture) 받는다.
+  // Esc는 맨 위 층 하나만 닫는다(확대 모달 → 내보내기 메뉴 → 슬라이드 크게 보기 → 그 아래 메뉴). 다른 핸들러보다 먼저(capture) 받는다.
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (mermaidModal && !mermaidModal.classList.contains('hidden')) closeMermaidModal();
-    else if (!VizUI.closeSlides()) return;
+    else if (!VizUI.closeExportMenu() && !VizUI.closeSlides()) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }, true);
@@ -5360,6 +5519,7 @@ quadrantChart
   if (mermaidColorScheme?.addEventListener) {
     mermaidColorScheme.addEventListener('change', () => {
       mermaidConfiguredTheme = null;
+      JiraUI.refreshTheme(); // JIRA 카드는 색이 코드에 들어 있어 새 코드로 그린다
       document.querySelectorAll('.mermaid-block:not([data-mermaid-pending="1"])').forEach((blockEl) => {
         const source = blockEl.dataset.mermaidSource;
         const viewport = blockEl.querySelector('.mermaid-viewport');
@@ -5471,26 +5631,13 @@ quadrantChart
     toggleBtn.className = 'mermaid-btn';
     toggleBtn.textContent = t('코드');
 
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'mermaid-btn';
-    copyBtn.textContent = t('복사');
-
     actions.appendChild(expandBtn);
     actions.appendChild(toggleBtn);
-    actions.appendChild(copyBtn);
-    for (const format of ['svg', 'png']) {
-      const saveBtn = document.createElement('button');
-      saveBtn.type = 'button';
-      saveBtn.className = 'mermaid-btn';
-      saveBtn.textContent = format.toUpperCase();
-      saveBtn.title = format === 'svg' ? t('SVG로 저장') : t('PNG로 저장');
-      saveBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (viewport.dataset.renderedSvg) VizUI.saveDiagram(viewport.querySelector('svg'), format, viewport.dataset.renderedBg);
-      });
-      actions.appendChild(saveBtn);
-    }
+    actions.appendChild(VizUI.exportButton({
+      getSvg: () => (viewport.dataset.renderedSvg ? viewport.querySelector('svg') : null),
+      getBackground: () => viewport.dataset.renderedBg,
+      getCode: () => source,
+    }));
     header.appendChild(titleEl);
     header.appendChild(actions);
 
@@ -5537,18 +5684,6 @@ quadrantChart
     viewport.addEventListener('click', () => {
       if (viewport.dataset.renderedSvg) {
         openMermaidModal(viewport.dataset.renderedSvg, source, title || 'mermaid', viewport.dataset.renderedBg);
-      }
-    });
-
-    copyBtn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(source);
-        copyBtn.textContent = t('✓ 복사됨');
-      } catch {
-        copyBtn.textContent = t('복사 실패');
-      } finally {
-        setTimeout(() => { copyBtn.textContent = t('복사'); }, 1500);
       }
     });
 
@@ -5975,6 +6110,13 @@ quadrantChart
     renderMarkdown,
     toast: showToast,
     keepBottom: () => { if (followBottom) scrollToBottom(); }, // 읽는 중이면 "새 응답"을 켜지 않는다
+  });
+  JiraUI.init({
+    renderMermaidInto,
+    openModal: openMermaidModal,
+    getTheme: getMermaidTheme,
+    openUrl: (url) => chrome.tabs.create({ url }),
+    refresh: refreshJiraCard,
   });
   updateAgentBar();
   init();
