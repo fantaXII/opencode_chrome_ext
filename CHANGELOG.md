@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.31.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.31.0...v2.31.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* 시각화 버튼이 긴 페이지도 주제별 다중 다이어그램으로 자세히 그리도록 개선 ([66e1283](https://github.com/fantaXII/opencode_chrome_ext/commit/66e12834fd59865ba81cd71c4b37463e0c3d528f))
+
 # [2.31.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.30.1...v2.31.0) (2026-12-29)
 
 
