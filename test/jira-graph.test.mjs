@@ -219,15 +219,17 @@ test('목록·막는 이슈 요약·텍스트 표', () => {
   assert.equal(table.at(-1), '+ 2개 더');
 });
 
-test('VISUALIZE_PROMPT(ko·en)는 슬라이드를 고르게 하지 않고 긴 글은 mindmap을 고르게 한다', () => {
+test('VISUALIZE_PROMPT(ko·en)는 슬라이드를 고르게 하지 않고 긴 글은 주제별 다중 다이어그램으로 나눈다', () => {
   const src = fs.readFileSync(path.join(ROOT, 'sidepanel', 'sidepanel.js'), 'utf8');
   const start = src.indexOf('  const VISUALIZE_PROMPT = {');
   const end = src.indexOf('  const TITLE_PROMPT_CHARS', start);
   assert.ok(start !== -1 && end > start);
   const prompt = new Function(`${src.slice(start, end)}\nreturn VISUALIZE_PROMPT;`)();
   for (const lang of ['ko', 'en']) assert.doesNotMatch(prompt[lang], /slides|슬라이드/i, lang);
-  assert.match(prompt.ko, /관점이 여러 개면 → mindmap/);
-  assert.match(prompt.en, /several viewpoints → mindmap/);
+  assert.match(prompt.ko, /2~5개의 ```mermaid 코드 블록/);
+  assert.match(prompt.en, /2 to 5 ```mermaid code blocks/);
+  assert.match(prompt.ko, /주제별 블록으로 나눕니다/);
+  assert.match(prompt.en, /split it into topic-based blocks/);
 });
 
 // ---- background: 조회 요청·보관·복원 ----

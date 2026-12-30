@@ -1375,14 +1375,15 @@ I18N.ready.then(function() {
 - 절차·단계·분기·판단 흐름 → flowchart
 - 시스템 구성요소와 연결·데이터 흐름 → flowchart (subgraph로 묶기)
 - 주고받는 호출·메시지 순서 → sequenceDiagram
-- 개념·주제의 계층 정리 → mindmap
+- 개념·주제의 계층·생태계 정리 → mindmap
 - 시간 순서·연혁 → timeline
 - 수치 추이·항목별 비교 → xychart-beta, 전체 대비 비율 → pie
-- 두 기준으로 항목 평가 → quadrantChart
-- 위 중 하나로 담기 어렵거나, 내용이 길어 다룰 관점이 여러 개면 → mindmap
+- 두 기준으로 항목 평가·트레이드오프 → quadrantChart
+- 단일 계층 개요로 정리하기 좋은 글 → mindmap
 
-## 2. 출력 형식
-- 다이어그램: 한두 문장 설명 뒤에 \`\`\`mermaid 코드 블록 하나.
+## 2. 구성과 출력 형식 (페이지 분량에 맞춥니다)
+- 짧거나 단일 주제 페이지: 한두 문장 설명 뒤에 \`\`\`mermaid 코드 블록 1개.
+- 내용이 길거나 섹션·관점이 여러 개인 페이지: 주요 주제별로 나누어 2~5개의 \`\`\`mermaid 코드 블록으로 시각화합니다. 각 주제의 성격에 맞는 다이어그램 종류를 조합해 쓰고(예: 배경은 timeline, 구조·모델은 flowchart, 분류·사례는 mindmap, 비교·트레이드오프는 quadrantChart/xychart-beta), 각 블록 앞에 짧은 소제목과 1문장 설명을 붙입니다. 필요하면 마지막에 핵심 시사점을 1~2문장으로 정리합니다.
 - 위 외의 형식(HTML, SVG, 이미지)은 쓰지 않습니다.
 
 ## 3. Mermaid 문법 — 이 규칙대로만 쓰세요 (어기면 그려지지 않습니다)
@@ -1391,7 +1392,7 @@ I18N.ready.then(function() {
 - mindmap·timeline·quadrantChart의 글자는 따옴표 없이 쓰고, 그 안에 : ( ) [ ] 를 넣지 않습니다.
 - sequenceDiagram의 참여자 이름은 따옴표 없이 씁니다(따옴표가 화면에 그대로 보입니다).
 - 줄바꿈이 필요하면 <br/>만 쓰되, flowchart·sequenceDiagram·mindmap에서만 씁니다. 그 밖의 종류(timeline·xychart-beta·pie·quadrantChart)에서는 제목과 항목에도 <br/>를 쓰지 않습니다(글자 그대로 보이거나 그려지지 않습니다).
-- 노드 글자는 짧게(20자 안팎) 쓰고, 한 블록에 다이어그램 하나, 노드는 15개 안팎으로 줄입니다.
+- 각 다이어그램은 읽기 쉽게 노드 글자를 간결하게(20자 안팎) 쓰고, 한 블록에 다이어그램 하나, 블록당 노드는 15개 안팎을 유지합니다. 내용이 많아 1개 블록에 다 담기 어려우면 내용을 줄여 버리지 말고 주제별 블록으로 나눕니다.
 - 글자 안에 따옴표를 또 넣어야 하면 따옴표 없이 풀어 씁니다.
 - 아래는 각 종류의 최소 예시입니다. 모양을 그대로 따르세요.
 
@@ -1434,13 +1435,14 @@ quadrantChart
     title 제목
     x-axis 낮음 --> 높음
     y-axis 낮음 --> 높음
-    quadrant-1 큰 영역
-    quadrant-2 영역 2
-    quadrant-3 영역 3
-    quadrant-4 영역 4
+    quadrant-1 우상 높음 높음
+    quadrant-2 좌상 낮음 높음
+    quadrant-3 좌하 낮음 낮음
+    quadrant-4 우하 높음 낮음
     항목 A: [0.3, 0.6]
 
 ## 4. 내용 규칙
+- 페이지의 주요 섹션, 핵심 개념, 비교 기준, 수치, 대표 사례를 빠뜨리지 말고 충분히 반영합니다.
 - 페이지에 없는 내용을 지어내지 않습니다. 페이지와 같은 언어로 씁니다.`,
     en: `Visualize the content of this page. Do not use any tools; answer directly.
 
@@ -1448,14 +1450,15 @@ quadrantChart
 - Procedure, steps, branches, decisions → flowchart
 - System components, connections, data flow → flowchart (group with subgraph)
 - Order of calls or messages between parties → sequenceDiagram
-- Hierarchy of concepts or topics → mindmap
+- Hierarchy of concepts, topics, or ecosystem → mindmap
 - Chronology or history → timeline
 - Numeric trends or comparison of items → xychart-beta; shares of a whole → pie
-- Rating items on two criteria → quadrantChart
-- Hard to fit in one of the above, or long content with several viewpoints → mindmap
+- Rating items on two criteria or tradeoffs → quadrantChart
+- Single hierarchical overview → mindmap
 
-## 2. Output format
-- Diagram: one or two sentences, then exactly one \`\`\`mermaid code block.
+## 2. Structure and output format (match the page length)
+- Short or single-topic page: one or two sentences, then 1 \`\`\`mermaid code block.
+- Long page or multiple sections/viewpoints: split by major topic into 2 to 5 \`\`\`mermaid code blocks. Combine the diagram types that best fit each topic (for example, timeline for background, flowchart for structure/models, mindmap for taxonomy/cases, quadrantChart or xychart-beta for comparisons/tradeoffs), with a short heading and one-sentence intro before each block. Add a 1–2 sentence closing summary of key takeaways if helpful.
 - Do not use any other format (HTML, SVG, images).
 
 ## 3. Mermaid syntax — follow these rules exactly, otherwise nothing is drawn
@@ -1464,7 +1467,7 @@ quadrantChart
 - In mindmap, timeline and quadrantChart write text without quotes, and do not put : ( ) [ ] inside it.
 - Write sequenceDiagram participant names without quotes (quotes are shown literally).
 - Use only <br/> for a line break, and only in flowchart, sequenceDiagram and mindmap. Do not use <br/> anywhere in other types (timeline, xychart-beta, pie, quadrantChart), titles included: it is shown literally or nothing is drawn.
-- Keep labels short (about 20 characters), one diagram per block, about 15 nodes.
+- Keep each diagram readable: concise labels (about 20 characters), one diagram per block, about 15 nodes per block. When a page has too much content for one block, split it into topic-based blocks instead of dropping important details.
 - If text would need quotes inside quotes, rephrase it without them.
 - Minimal examples of each type follow. Copy their shape exactly.
 
@@ -1507,13 +1510,14 @@ quadrantChart
     title Title
     x-axis Low --> High
     y-axis Low --> High
-    quadrant-1 Area 1
-    quadrant-2 Area 2
-    quadrant-3 Area 3
-    quadrant-4 Area 4
+    quadrant-1 Top right high high
+    quadrant-2 Top left low high
+    quadrant-3 Bottom left low low
+    quadrant-4 Bottom right high low
     Item A: [0.3, 0.6]
 
 ## 4. Content rules
+- Cover the page's major sections, key concepts, comparison criteria, figures, and notable examples without omitting important parts.
 - Do not invent anything that is not on the page. Write in the same language as the page.`,
   };
   const TITLE_PROMPT_CHARS = 120;
