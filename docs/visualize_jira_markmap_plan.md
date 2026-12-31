@@ -1,6 +1,6 @@
 # 시각화 개선 계획: JIRA 관계도 + markmap 마인드맵
 
-- 작성: 2026-12-30, 검토·개정: 2026-12-30(2차: Mermaid 11.17.2 실측 반영), 상태: **1-A 구현 대상 확정**
+- 작성: 2026-12-30, 검토·개정: 2026-12-30(2차: Mermaid 11.17.2 실측 반영), 상태: **1-A 구현 완료 · 내용 시각화 확장: [`visualize_jira_content_spec.md`](./visualize_jira_content_spec.md)**
 - 대상 JIRA: **사내 Server/Data Center** (Cloud는 범위 밖)
 - 관련 문서: `visualize_quick_action_design.md`(현재 구현)
 - 참조: [markmap](https://github.com/markmap/markmap)(대안 검토), [jira-dependency-graph](https://github.com/zarifpour/jira-dependency-graph) (둘 다 MIT)
@@ -493,7 +493,7 @@ JIRA 탭 안에서 같은 사이트(`same-origin`)로 요청하므로 브라우�
 ## 8. 하지 않을 것
 
 - JIRA Cloud, JIRA 수정(상태 변경·댓글), API 토큰 저장
-- 이슈 설명·댓글을 읽어 숨은 관계를 추측하기
+- 이슈 설명·댓글을 읽어 숨은 관계를 추측하기 *(※ 2026-12-31 후속 스펙 [`visualize_jira_content_spec.md`](./visualize_jira_content_spec.md)에서 2단계 IPC `get-jira-content`로 **시작 이슈** 본문·댓글·이력 기반 내용 다중 다이어그램 시각화를 추가. 관계도 그래프 자체는 기존처럼 메타데이터만 사용)*
 - 외부 렌더링 서비스 사용(참조 저장소는 Google 차트 서버로 이미지를 만든다)
 
 ## 9. 결정 사항 (2026-12-30)

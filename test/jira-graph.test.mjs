@@ -559,3 +559,196 @@ test('탭 조회: JIRA가 아니면 요청하지 않는다. context path가 다�
   const c = await runInTab(source, () => json({}, { status: 404 }), { context: null, cache: { [BASE]: FIELDS } });
   assert.ok(c.requests[0].url.startsWith(`${BASE}/rest/api/2/issue/A-1?`));
 });
+
+// ---- JIRA 내용 시각화 (Phase 1: 2단계 IPC, 프롬프트, 저장 순서) ----
+
+test('JIRA_VISUALIZE_PROMPT(ko·en): 인젝션 경계·Mermaid 11.17.2 규칙 포함 및 VISUALIZE_PROMPT 슬라이스 무영향', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'sidepanel', 'sidepanel.js'), 'utf8');
+  const start = src.indexOf('  const JIRA_VISUALIZE_PROMPT = {');
+  const end = src.indexOf('  const BUILTIN_QUICK_ACTIONS', start);
+  assert.ok(start !== -1 && end > start);
+  const prompt = new Function(`${src.slice(start, end)}\nreturn JIRA_VISUALIZE_PROMPT;`)();
+  for (const lang of ['ko', 'en']) {
+    assert.match(prompt[lang], /<page-content>/);
+    assert.match(prompt[lang], /sequenceDiagram/);
+    assert.match(prompt[lang], /timeline/);
+    assert.match(prompt[lang], /\$\$/);
+    assert.match(prompt[lang], /YYYY-MM-DD/);
+  }
+});
+
+test('새로고침(↻)은 같은 위치의 카드 순서를 유지하고, 관계 없음 조기 return은 lastMessagePosition을 부르지 않는다', async (t) => {
+  const server = await startMockOpencode();
+  let v = 1;
+  const bg = await loadBackground({
+    port: server.port,
+    local: { managedServerPort: server.port, workingDirectory: '/work', selectedModel: { providerID: 'mock', modelID: 'model' } },
+    tabsQuery: async () => [TAB],
+    scripting: {
+      executeScript: async () => [{ result: okData({ issues: [issue('A-1', { issuelinks: [out('1', `A-${v + 1}`)] })] }) }],
+    },
+  });
+  t.after(() => { bg.cleanup(); return server.close(); });
+  const sid = (await bg.send({ action: 'create-session', tabId: TAB.id })).sessionId;
+  const first = await bg.send({ action: 'get-jira-graph', tabId: TAB.id, sessionId: sid, url: TAB.url });
+  v = 2;
+  const second = await bg.send({ action: 'get-jira-graph', tabId: TAB.id, sessionId: sid, url: TAB.url });
+  v = 3;
+  const refreshed = await bg.send({ action: 'get-jira-graph', tabId: TAB.id, sessionId: sid, url: TAB.url, replaceId: first.entry.id });
+  assert.equal(refreshed.success, true);
+  assert.deepEqual(bg.sessionStorage.jiraGraphs.map((g) => g.id), [first.entry.id, second.entry.id], '앞 카드 새로고침 후에도 순서 유지');
+  assert.deepEqual(keys(bg.sessionStorage.jiraGraphs[0].graph), ['A-1', 'A-4']);
+});
+
+test('get-jira-graph(v2)는 limit=10으로 경량 위치 조회를 하고, 관계 없으면 조회하지 않는다', async (t) => {
+  const { server, bg, get, done } = await setup({ v2: true });
+  t.after(done);
+  assert.equal((await bg.send({ action: 'init-server' })).apiVersion, 'v2');
+  const sid = (await bg.send({ action: 'create-session', tabId: TAB.id })).sessionId;
+  server.state.messages[sid] = [
+    { id: 'u1', type: 'user', text: 'first' },
+    { id: 'u2', type: 'user', text: 'second' },
+  ];
+  const res = await get({ sessionId: sid });
+  assert.equal(res.success, true);
+  assert.equal(res.entry.afterId, 'u2');
+  assert.equal(res.entry.atStart, false);
+});
+
+test('get-jira-content 및 fetchJiraContentInTab: changelog 타임아웃 폴백·댓글 asc 추가 조회·desc 무조회·selectedText', async (t) => {
+  const server = await startMockOpencode();
+  const captured = [];
+  const bg = await loadBackground({
+    port: server.port,
+    local: { managedServerPort: server.port, workingDirectory: '/work', selectedModel: { providerID: 'mock', modelID: 'model' } },
+    tabsQuery: async () => [TAB],
+    scripting: {
+      executeScript: async (opts) => {
+        captured.push(opts);
+        return [{
+          result: {
+            ok: true,
+            base: BASE,
+            selectedText: 'ERR line 42',
+            issue: {
+              key: 'A-1',
+              changelog: [{ created: '2026-12-10T00:00:00Z', author: 'Kim', field: 'status', from: '할 일', to: '진행 중' }],
+              fields: {
+                summary: '결제 오류',
+                status: { name: '진행 중' },
+                description: '결제 실패 원인 분석 본문',
+                comment: { total: 1, comments: [{ id: '1', created: '2026-12-10T01:00:00Z', author: { displayName: 'Lee' }, body: '확인했습니다' }] },
+              },
+            },
+          },
+        }];
+      },
+    },
+  });
+  t.after(() => { bg.cleanup(); return server.close(); });
+  const contentRes = await bg.send({ action: 'get-jira-content', tabId: TAB.id, url: TAB.url });
+  assert.equal(contentRes.success, true);
+  assert.equal(contentRes.jiraContext.title, 'A-1 결제 오류');
+  assert.equal(contentRes.jiraContext.selectedText, 'ERR line 42');
+  assert.equal(contentRes.jiraContext.hasMeaningfulContent, true);
+  assert.equal(contentRes.jiraContext.stats.source, 'jira-rest');
+  assert.equal(contentRes.jiraContext.stats.changelogCount, 1);
+
+  const fnSource = captured[0].func.toString();
+  const runContent = async (handler, { jira = true, sel = '선택 텍스트', limits = {} } = {}) => {
+    const requests = [];
+    const sandbox = {
+      document: {
+        querySelector: (selector) => {
+          if (selector === 'meta[name^="ajs-"]') return jira ? {} : null;
+          if (selector === 'meta[name="ajs-context-path"]') return { getAttribute: () => '/jira' };
+          return null;
+        },
+      },
+      location: { origin: 'https://jira.example.com', pathname: '/jira/browse/A-1' },
+      window: { getSelection: () => ({ toString: () => sel }) },
+      AbortController, setTimeout, clearTimeout, Date,
+      fetch: async (url, init) => {
+        requests.push({ url, init });
+        const u = new URL(url);
+        return handler(u.pathname.replace(/^\/jira/, ''), u, init);
+      },
+    };
+    const fn = vm.runInNewContext(`(${fnSource})`, sandbox);
+    const result = await fn('A-1', { timeoutMs: 20000, changelogTimeoutMs: 50, ...limits });
+    return { result: JSON.parse(JSON.stringify(result)), requests };
+  };
+
+  // expand=changelog 타임아웃 시 changelog 없이 1회 재시도
+  let firstCall = true;
+  const fallback = await runContent((p, u, init) => {
+    if (firstCall) {
+      firstCall = false;
+      assert.equal(u.searchParams.get('expand'), 'changelog');
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+    }
+    assert.equal(u.searchParams.get('expand'), null);
+    return json({
+      key: 'A-1',
+      fields: {
+        summary: '복구됨',
+        description: '본문',
+        comment: { total: 1, comments: [] },
+      },
+    });
+  });
+  assert.equal(fallback.result.ok, true);
+  assert.equal(fallback.requests.length, 2);
+  assert.equal(fallback.result.issue.fields.summary, '복구됨');
+  assert.equal(fallback.result.selectedText, '선택 텍스트');
+
+  // 댓글 asc + total > length → 끝 구간 1회 추가 조회 후 id 중복 제거·정렬
+  const asc = await runContent((p) => {
+    if (p.endsWith('/comment')) {
+      return json({
+        comments: [
+          { id: '2', created: '2026-12-02T00:00:00Z', author: { displayName: 'B' }, body: '중복' },
+          { id: '30', created: '2026-12-30T00:00:00Z', author: { displayName: 'Z' }, body: '최신' },
+        ],
+      });
+    }
+    return json({
+      key: 'A-1',
+      fields: {
+        summary: '긴 댓글',
+        comment: {
+          total: 30,
+          comments: [
+            { id: '1', created: '2026-12-01T00:00:00Z', author: { displayName: 'A' }, body: '첫번째' },
+            { id: '2', created: '2026-12-02T00:00:00Z', author: { displayName: 'B' }, body: '두번째' },
+          ],
+        },
+      },
+    });
+  });
+  assert.equal(asc.requests.length, 2);
+  assert.ok(asc.requests[1].url.includes('/comment?startAt=10&maxResults=20'));
+  assert.equal(asc.result.issue.fields.comment.total, 30);
+  assert.equal(asc.result.issue.fields.comment.comments.at(-1).id, '30');
+
+  // 댓글 desc → 앞쪽이 이미 최신이므로 추가 조회 없음
+  const desc = await runContent(() => json({
+    key: 'A-1',
+    fields: {
+      summary: '역순 댓글',
+      comment: {
+        total: 30,
+        comments: [
+          { id: '30', created: '2026-12-30T00:00:00Z', author: { displayName: 'Z' }, body: '최신' },
+          { id: '29', created: '2026-12-29T00:00:00Z', author: { displayName: 'Y' }, body: '직전' },
+        ],
+      },
+    },
+  }));
+  assert.equal(desc.requests.length, 1);
+
+  // not-jira / auth / not-found
+  assert.deepEqual((await runContent(() => json({}), { jira: false })).result, { ok: false, reason: 'not-jira' });
+  assert.equal((await runContent(() => json({}, { status: 401 }))).result.reason, 'auth');
+  assert.equal((await runContent(() => json({}, { status: 404 }))).result.reason, 'not-found');
+});

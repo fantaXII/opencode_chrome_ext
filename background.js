@@ -18,6 +18,7 @@ import { createPasswordStore, createServerFetch, probeV2 } from './lib/opencode-
 import { createV2EventAdapter, v2ActiveToStatusMap, flattenV2History, v2FallbackFromMessages, v2PermissionToAsk, v2FormToAsk, v2FormAnswer, v2List, v2ModelsToProviders, v2DefaultModel, v2AgentsToV1, v2CommandsToV1, v2McpToV1, v2SessionToV1, v2ContextUsageToHud, v2UsageLimitsToHud, v1MessagesToHudContext } from './lib/opencode-v2.mjs';
 import { extractMermaidFromTool } from './lib/mermaid-extract.mjs';
 import { parseIssueKeyFromUrl, isIssueKey, buildJiraGraph, hasRelations, JIRA_MAX_ISSUES } from './lib/jira-graph.mjs';
+import { JIRA_CONTEXT_MAX_CHARS, buildJiraContext, validatePageContentOverride } from './lib/jira-context.mjs';
 
 // 응답 대기 중 SW가 30초 idle로 종료되면 SSE 스트림·타임아웃이 함께 사라져 UI가 멈춘다.
 // → 대기 중에는 주기적으로 확장 API를 호출해 종료를 막고, 그래도 죽으면 재시작 시 복구한다.
@@ -57,6 +58,8 @@ const PAGE_BODY_MIN_CHARS = 200;            // 이보다 짧으면 본문을 읽
 // ============================================
 
 const JIRA_TIMEOUT_MS = 20000;              // JIRA 관계 조회 전체(탭 안의 모든 요청)
+const JIRA_CONTENT_TIMEOUT_MS = 20000;      // JIRA 내용 조회 전체(2단계 IPC)
+const JIRA_CHANGELOG_TIMEOUT_MS = 5000;     // expand=changelog 개별 타임아웃(초과 시 제외 후 재시도)
 const JIRA_MAX_REQUESTS = 30;
 const JIRA_BATCH_KEYS = 20;                  // 묶음 조회 한 번의 키 수(GET URL 길이 제한)
 
@@ -150,8 +153,9 @@ const jiraInFlight = new Set();              // 조회 중인 sessionId
 
 async function storeJiraGraph(entry) {
   await jiraGraphsLoaded;
-  jiraGraphs = jiraGraphs.filter((g) => g.id !== entry.id);
-  jiraGraphs.push(entry);
+  const idx = jiraGraphs.findIndex((g) => g.id === entry.id);
+  if (idx !== -1) jiraGraphs[idx] = entry; // 새로고침(↻)은 제자리 교체해 같은 위치의 카드 순서를 지킨다
+  else jiraGraphs.push(entry);
   const mine = jiraGraphs.filter((g) => g.sessionId === entry.sessionId);
   const drop = new Set(mine.slice(0, Math.max(0, mine.length - MAX_GRAPHS_PER_SESSION)));
   jiraGraphs = jiraGraphs.filter((g) => !drop.has(g)).slice(-MAX_GRAPHS_TOTAL);
@@ -1611,7 +1615,7 @@ const PAGE_SECTION_TAGS = { body: 'page-content', selection: 'selected-text' };
 
 /** 태그로 감쌀 내용에 닫는 태그가 들어 있으면 끝 표시가 어긋나므로 무력화한다. */
 function wrapPageSection(tag, label, text) {
-  const safe = String(text).replace(/<\/(page-content|selected-text)>/gi, '</ $1>');
+  const safe = String(text).replace(/<(\/?)\s*(page-content|selected-text)\b([^>]*)>/gi, '<$1 $2$3>');
   return `${label}\n<${tag}>\n${safe}\n</${tag}>\n\n`;
 }
 
@@ -1901,17 +1905,31 @@ async function fetchJiraInTab(startKey, limits, fieldCache) {
   }
 }
 
-/** 마지막 메시지 id(관계도를 다시 그릴 위치). 서버에서 못 읽으면 null. */
+/** 마지막 메시지 id(관계도를 다시 그릴 위치). v2는 최신 소량만 조회하고, 실패 시 null. */
 async function lastMessagePosition(sessionId) {
-  let timer;
-  const history = await Promise.race([
-    getSessionHistory(sessionId),
-    new Promise((resolve) => { timer = setTimeout(() => resolve(null), 3000); }),
-  ]);
-  clearTimeout(timer);
-  if (!history?.success) return { afterId: null, atStart: false };
-  const last = history.messages.at(-1);
-  return { afterId: last?.id || null, atStart: !last };
+  const session = sessions.get(sessionId);
+  if (!session) return { afterId: null, atStart: false };
+  try {
+    const signal = AbortSignal.timeout(3000);
+    if ((await apiFor(session.port)) === 'v2') {
+      const res = await ocFetch(`http://127.0.0.1:${session.port}/api/session/${encodeURIComponent(sessionId)}/message?limit=10`, { signal });
+      if (!res.ok) return { afterId: null, atStart: false };
+      const body = await res.json();
+      const page = Array.isArray(body?.data) ? body.data : [];
+      if (page.length === 0) return { afterId: null, atStart: true };
+      const flat = flattenV2History(page.slice().reverse());
+      const last = flat.at(-1);
+      return { afterId: last?.id || null, atStart: !last };
+    }
+    const res = await ocFetch(`http://127.0.0.1:${session.port}/session/${sessionId}/message`, { signal });
+    if (!res.ok) return { afterId: null, atStart: false };
+    const raw = await res.json();
+    const items = (Array.isArray(raw) ? raw : []).filter((m) => m.info?.role === 'user' || m.info?.role === 'assistant');
+    const last = items.at(-1);
+    return { afterId: last?.info?.id || null, atStart: !last };
+  } catch {
+    return { afterId: null, atStart: false };
+  }
 }
 
 /**
@@ -1937,7 +1955,6 @@ async function getJiraGraph({ tabId, sessionId, url, replaceId = null }) {
   if (jiraInFlight.has(sessionId)) return { success: false, reason: 'busy' };
   jiraInFlight.add(sessionId);
   try {
-    const position = previous ? null : lastMessagePosition(sessionId);
     const cache = (await chrome.storage.session.get(JIRA_FIELDS_KEY).catch(() => ({})))?.[JIRA_FIELDS_KEY] || {};
     let data;
     try {
@@ -1963,9 +1980,10 @@ async function getJiraGraph({ tabId, sessionId, url, replaceId = null }) {
     debugLog('INFO', `jira: ${key} - issues=${graph.nodes.length}, edges=${graph.edges.length}, more=${graph.more}, partial=${graph.partial || 'no'}`);
     // 관계를 다 못 읽어 비어 있는 것은 "관계 없음"이 아니라 실패다
     if (!hasRelations(graph)) return { success: false, reason: graph.partial || 'no-relations' };
+    const position = previous ? null : await lastMessagePosition(sessionId);
     const entry = previous
       ? { ...previous, graph }
-      : { id: generateUUID(), sessionId, ...(await position), graph };
+      : { id: generateUUID(), sessionId, ...position, graph };
     await storeJiraGraph(entry);
     return { success: true, entry };
   } catch (e) {
@@ -1974,6 +1992,211 @@ async function getJiraGraph({ tabId, sessionId, url, replaceId = null }) {
   } finally {
     jiraInFlight.delete(sessionId);
   }
+}
+
+// 탭 안에서 실행되는 JIRA 내용 조회 함수 — 바깥 스코프를 참조할 수 없다(executeScript가 직렬화해 주입).
+// 2단계 IPC(Fast Graph First): 시작 이슈의 본문·댓글·변경 이력·선택 텍스트만 읽어 탭 안에서 선필터링·절삭한다.
+async function fetchJiraContentInTab(startKey, limits) {
+  const KEY_RE = /^[A-Z][A-Z0-9_]*-\d+$/;
+  if (!KEY_RE.test(startKey || '')) return { ok: false, reason: 'not-found' };
+  if (!document.querySelector('meta[name^="ajs-"]')) return { ok: false, reason: 'not-jira' };
+
+  const meta = document.querySelector('meta[name="ajs-context-path"]')?.getAttribute('content');
+  let context = typeof meta === 'string' ? meta : (location.pathname.match(/^(.*?)\/(?:browse|projects)\//)?.[1] || '');
+  context = context.replace(/\/+$/, '');
+  if (context && !/^(\/[A-Za-z0-9._~-]+)+$/.test(context)) context = '';
+  const base = location.origin + context;
+
+  const deadline = Date.now() + limits.timeoutMs;
+  const get = async (path, timeoutMs) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { error: 'timeout' };
+    const budget = Math.max(1, Math.min(timeoutMs || remaining, remaining));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), budget);
+    try {
+      const res = await fetch(base + path, { method: 'GET', headers: { Accept: 'application/json' }, signal: ctrl.signal });
+      if (res.status === 401 || res.status === 403 || res.redirected) return { error: 'auth', status: res.status };
+      if (res.status === 404) return { error: 'not-found', status: 404 };
+      if (!res.ok) return { error: 'http', status: res.status };
+      if (!/json/i.test(res.headers.get('content-type') || '')) return { error: 'auth', status: res.status };
+      return { body: await res.json() };
+    } catch {
+      return { error: ctrl.signal.aborted ? 'timeout' : 'auth' };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const cutMid = (text, max) => {
+    const s = String(text ?? '');
+    if (s.length <= max) return s;
+    const head = Math.floor((max - 32) * 0.7);
+    const tail = Math.max(0, max - 32 - head);
+    const omitted = s.length - head - tail;
+    return `${s.slice(0, head)}\n…(중략 ${omitted}자)…\n${tail > 0 ? s.slice(s.length - tail) : ''}`;
+  };
+
+  const fields = 'summary,status,issuetype,priority,resolution,assignee,reporter,created,updated,labels,components,description,comment';
+  let res = await get(`/rest/api/2/issue/${startKey}?fields=${fields}&expand=changelog`, limits.changelogTimeoutMs);
+  if (res.error === 'timeout' || res.error === 'http') {
+    // expand=changelog가 느리거나 크거나 400/413/500을 주면 changelog 없이 1회 재시도한다
+    res = await get(`/rest/api/2/issue/${startKey}?fields=${fields}`, limits.timeoutMs);
+  }
+  if (res.error) return { ok: false, reason: res.error, status: res.status };
+  const raw = res.body;
+  if (!raw?.fields) return { ok: false, reason: 'http' };
+
+  const f = raw.fields;
+  const tracked = { status: true, resolution: true, assignee: true };
+  const histories = Array.isArray(raw.changelog?.histories) ? raw.changelog.histories : [];
+  const changes = [];
+  for (const h of histories) {
+    const items = Array.isArray(h?.items) ? h.items : [];
+    const created = typeof h?.created === 'string' ? h.created : '';
+    const author = typeof h?.author?.displayName === 'string' ? h.author.displayName : (typeof h?.author?.name === 'string' ? h.author.name : '');
+    for (const item of items) {
+      const field = typeof item?.field === 'string' ? item.field.toLowerCase() : '';
+      if (!tracked[field]) continue;
+      changes.push({
+        created,
+        author,
+        field,
+        from: typeof item?.fromString === 'string' ? item.fromString : String(item?.from ?? ''),
+        to: typeof item?.toString === 'string' ? item.toString : String(item?.to ?? ''),
+      });
+    }
+  }
+  changes.sort((a, b) => (Date.parse(a.created) || 0) - (Date.parse(b.created) || 0));
+  const changelog = changes.length > 20 ? [changes[0], ...changes.slice(-19)] : changes;
+
+  const commentObj = f.comment && typeof f.comment === 'object' ? f.comment : {};
+  const baseComments = Array.isArray(commentObj.comments) ? commentObj.comments : [];
+  const reportedTotal = typeof commentObj.total === 'number' ? commentObj.total : baseComments.length;
+  let allComments = baseComments;
+  // Server/DC 관리 설정에 따라 정렬 방향이 다를 수 있어, 오름차순일 때만 끝(최신) 구간을 1회 추가 조회한다
+  if (reportedTotal > baseComments.length && baseComments.length >= 2) {
+    const firstTs = Date.parse(baseComments[0]?.created) || 0;
+    const lastTs = Date.parse(baseComments[baseComments.length - 1]?.created) || 0;
+    if (firstTs <= lastTs) {
+      const startAt = Math.max(0, reportedTotal - 20);
+      const extra = await get(`/rest/api/2/issue/${startKey}/comment?startAt=${startAt}&maxResults=20`, 5000);
+      if (Array.isArray(extra.body?.comments)) allComments = [...baseComments, ...extra.body.comments];
+    }
+  }
+  const byId = new Map();
+  let anon = 0;
+  for (const c of allComments) {
+    if (!c || typeof c !== 'object') continue;
+    const id = c.id != null && String(c.id) !== '' ? `id:${c.id}` : `anon:${anon++}`;
+    byId.set(id, {
+      id: c.id != null ? String(c.id) : id,
+      created: typeof c.created === 'string' ? c.created : '',
+      author: typeof c.author?.displayName === 'string' ? c.author.displayName : (typeof c.author?.name === 'string' ? c.author.name : ''),
+      body: typeof c.body === 'string' ? cutMid(c.body, 4000) : '',
+    });
+  }
+  const sortedComments = [...byId.values()].sort((a, b) => (Date.parse(a.created) || 0) - (Date.parse(b.created) || 0));
+  const pickedComments = sortedComments.length > 25
+    ? [...sortedComments.slice(0, 2), ...sortedComments.slice(-23)]
+    : sortedComments;
+
+  const sel = (typeof window !== 'undefined' ? window.getSelection?.()?.toString() : '') || '';
+  const selectedText = sel.trim() ? sel.trim().slice(0, 20000) : null;
+
+  const pickPerson = (p) => (p && typeof p === 'object' ? { displayName: typeof p.displayName === 'string' ? p.displayName : '', name: typeof p.name === 'string' ? p.name : '' } : null);
+  return {
+    ok: true,
+    base,
+    selectedText,
+    issue: {
+      key: startKey,
+      changelog,
+      fields: {
+        summary: typeof f.summary === 'string' ? f.summary : '',
+        status: f.status?.name ? { name: String(f.status.name) } : null,
+        issuetype: f.issuetype?.name ? { name: String(f.issuetype.name) } : null,
+        priority: f.priority?.name ? { name: String(f.priority.name) } : null,
+        resolution: f.resolution?.name ? { name: String(f.resolution.name) } : null,
+        assignee: pickPerson(f.assignee),
+        reporter: pickPerson(f.reporter),
+        created: typeof f.created === 'string' ? f.created : '',
+        updated: typeof f.updated === 'string' ? f.updated : '',
+        labels: Array.isArray(f.labels) ? f.labels.filter((x) => typeof x === 'string') : [],
+        components: Array.isArray(f.components) ? f.components.map((c) => (c?.name ? { name: String(c.name) } : null)).filter(Boolean) : [],
+        description: typeof f.description === 'string' ? cutMid(f.description, 24000) : '',
+        comment: { total: Math.max(reportedTotal, sortedComments.length), comments: pickedComments },
+      },
+    },
+  };
+}
+
+/** 2단계 IPC: 시작 이슈의 본문·댓글·변경 이력·선택 텍스트를 읽어 AI 전달용 컨텍스트(일회성)를 만든다. */
+async function getJiraContent({ tabId, url, graph = null }) {
+  if (tabId == null) return { success: false, reason: 'inject' };
+  const key = parseIssueKeyFromUrl(url) || (isIssueKey(graph?.key) ? graph.key : null);
+  if (!isIssueKey(key)) return { success: false, reason: 'not-jira' };
+  let data;
+  try {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: fetchJiraContentInTab,
+      args: [key, { timeoutMs: JIRA_CONTENT_TIMEOUT_MS, changelogTimeoutMs: JIRA_CHANGELOG_TIMEOUT_MS }],
+    });
+    data = injection?.result;
+  } catch (e) {
+    debugLog('WARN', `jira content: inject failed - ${e.message}`);
+    return { success: false, reason: 'inject' };
+  }
+  if (!data?.ok) {
+    const reason = data?.reason || 'inject';
+    if (reason !== 'not-jira') debugLog('WARN', `jira content: ${key} failed - ${reason}${data?.status ? ` (${data.status})` : ''}`);
+    return { success: false, reason };
+  }
+  const jiraContext = buildJiraContext({
+    issue: data.issue,
+    graph,
+    base: data.base,
+    url,
+    selectedText: data.selectedText,
+    maxChars: JIRA_CONTEXT_MAX_CHARS,
+  });
+  debugLog('INFO', `jira content: ${key} - chars=${jiraContext.text.length}, comments=${jiraContext.stats.commentsIncluded}/${jiraContext.stats.commentsTotal}, changelog=${jiraContext.stats.changelogCount}, truncated=${jiraContext.truncated}`);
+  return { success: true, jiraContext };
+}
+
+/**
+ * send-message / queue-message가 붙일 탭 정보를 결정한다.
+ * 우선순위: skipPageContext > 유효한 pageContentOverride > getCurrentTabInfo.
+ */
+async function resolvePromptTabInfo(message) {
+  if (message.skipPageContext === true) return {};
+  if (message.pageContentOverride) {
+    const override = validatePageContentOverride(message.pageContentOverride, { maxChars: JIRA_CONTEXT_MAX_CHARS });
+    if (override) {
+      return {
+        url: override.url,
+        title: override.title,
+        pageContent: {
+          text: override.text,
+          truncated: override.truncated,
+          selectedText: override.selectedText,
+        },
+        pageRead: {
+          mode: 'full',
+          url: override.url,
+          status: override.text.length < PAGE_BODY_MIN_CHARS ? 'short' : 'ok',
+          chars: override.text.length,
+          truncated: override.truncated,
+          source: override.stats?.source || 'jira-rest',
+          ...(override.stats && { jira: override.stats }),
+        },
+      };
+    }
+    debugLog('WARN', 'pageContentOverride rejected by validator');
+    return {};
+  }
+  return getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
 }
 
 /**
@@ -3483,10 +3706,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
           }
           // readPage: 빠른 실행 버튼·"브라우저 기준으로 읽기" — 이번 한 번은 설정과 무관하게 본문을 읽어 보낸다
-          // skipPageContext: 다이어그램 수정 요청 등 — 설정·세션별 full과 무관하게 페이지 정보를 붙이지 않고 읽지도 않는다
-          const tabInfo = message.skipPageContext === true
-            ? {}
-            : await getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
+          // skipPageContext: 다이어그램 수정 요청 등 — 설정·세션별 full·override와 무관하게 페이지 정보를 붙이지 않고 읽지도 않는다
+          // pageContentOverride: JIRA REST 등 이미 읽은 구조화 본문(DOM 스크래핑 생략)
+          const tabInfo = await resolvePromptTabInfo(message);
           let replacedSessionId = null;
 
           const doSendMessage = async (sid) => {
@@ -3577,9 +3799,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         // 응답 중에 보낸 메시지: 진행 중인 구독을 유지한 채 서버 큐에 넣는다(queueMessage 참고).
         case 'queue-message': {
-          const tabInfo = message.skipPageContext === true
-            ? {}
-            : await getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
+          const tabInfo = await resolvePromptTabInfo(message);
           const result = await queueMessage(message.sessionId, message.message, tabInfo);
           sendResponse({ success: true, ...result, ...(tabInfo.pageRead && { pageRead: tabInfo.pageRead }) });
           break;
@@ -3709,6 +3929,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'get-jira-graph': {
           sendResponse(await getJiraGraph(message));
+          break;
+        }
+
+        case 'get-jira-content': {
+          sendResponse(await getJiraContent(message));
           break;
         }
 

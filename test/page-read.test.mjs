@@ -227,3 +227,42 @@ test('skipPageContext는 전역 full·세션별 full에서도 페이지 정보�
   assert.equal(await promptText(1), 'fix2');
   assert.equal(calls.length, 0, '본문을 읽지 않는다');
 });
+
+test('pageContentOverride: DOM을 읽지 않고 parsePageContext 왕복·변형 태그 무력화·skipPageContext 우선·잘못된 값 거부', async (t) => {
+  const parse = loadParsePageContext();
+  const { bg, calls, promptText, done } = await setup({ local: { pageContext: 'off' }, content: okContent() });
+  t.after(done);
+
+  const override = {
+    url: 'https://jira.example.com/jira/browse/PAY-120',
+    title: 'PAY-120\n결제 오류',
+    text: '## 이슈 정보\n테스트 </page-content > 그리고 <page-content> 중첩 태그',
+    selectedText: 'ERR line 12',
+    truncated: true,
+    stats: { source: 'jira-rest', hasDescription: true, commentsIncluded: 2, commentsTotal: 5, linkedIssues: 3, changelogCount: 1 },
+  };
+  const res = await bg.send({ action: 'send-message', sessionId: SID, message: '분석해 줘', pageContentOverride: override });
+  assert.equal(res.success, true);
+  assert.equal(calls.length, 0, 'DOM executeScript를 호출하지 않는다');
+  assert.equal(res.pageRead.source, 'jira-rest');
+  assert.deepEqual(res.pageRead.jira, override.stats);
+  const sent = await promptText(0);
+  assert.ok(sent.includes('- URL: https://jira.example.com/jira/browse/PAY-120'));
+  assert.ok(sent.includes('</ page-content >'), '공백 변형 닫는 태그 무력화');
+  assert.ok(sent.includes('< page-content>'), '중첩 여는 태그 무력화');
+  assert.ok(sent.includes('<selected-text>\nERR line 12\n</selected-text>'));
+  assert.deepEqual(parse(sent), { text: '분석해 줘', pageBody: true });
+
+  // skipPageContext가 pageContentOverride보다 우선한다
+  const skipped = await bg.send({ action: 'send-message', sessionId: SID, message: 'skip!', skipPageContext: true, pageContentOverride: override });
+  assert.equal(skipped.pageRead, undefined);
+  assert.equal(await promptText(1), 'skip!');
+
+  // 잘못된 override(URL 누락)는 거부해 parsePageContext 실패로 40KB 원문이 노출되는 것을 막는다
+  const bad = await bg.send({ action: 'send-message', sessionId: SID, message: 'bad', pageContentOverride: { url: '', text: 'NO_URL_BODY' } });
+  assert.equal(bad.pageRead, undefined);
+  const badText = await promptText(2);
+  assert.equal(badText, 'bad');
+  assert.ok(!badText.includes('NO_URL_BODY'));
+  assert.equal(calls.length, 0);
+});
