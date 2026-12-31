@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.32.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.31.1...v2.32.0) (2026-12-31)
+
+
+### Features
+
+* JIRA 이슈 관계도와 본문·댓글 기반 다중 다이어그램 통합 시각화 추가 ([c719bec](https://github.com/fantaXII/opencode_chrome_ext/commit/c719bec5deb9277770a6cd6ca012325e22cd78e8))
+
 ## [2.31.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.31.0...v2.31.1) (2026-12-30)
 
 
