@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.32.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.32.0...v2.32.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* WSL 콜드 부팅 중 타임아웃 강제 종료로 init이 크래시해 연결 실패하던 문제 수정 ([c992e9a](https://github.com/fantaXII/opencode_chrome_ext/commit/c992e9ad92487f6427215c58d482ebb1db234990))
+
 # [2.32.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.31.1...v2.32.0) (2026-12-31)
 
 
