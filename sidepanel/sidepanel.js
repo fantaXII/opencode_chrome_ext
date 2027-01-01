@@ -551,12 +551,16 @@ I18N.ready.then(function() {
 
   async function init() {
     updateConnectionStatus('connecting');
-    loadWorkingDirectory();
+    // 연결 전에는 저장된 작업 폴더만 표시하고 get-default-directory(wsl.exe 호출)는 생략한다.
+    // WSL 콜드 부팅과 겹쳐 짧은 타임아웃(get-home-dir)으로 wsl.exe를 끊는 레이스를 막기 위함이다.
+    loadWorkingDirectory({ allowDefaultProbe: false });
 
+    let serverConnected = false;
     try {
       const serverState = await sendMessageToBackground('init-server');
 
       if (serverState.success && serverState.available) {
+        serverConnected = true;
         hideNativeHostGuide();
         updateConnectionStatus('connected');
         refreshRuntimeBadge();
@@ -585,17 +589,20 @@ I18N.ready.then(function() {
       updateConnectionStatus('error');
     }
 
-    // 현재 탭으로 초기화
-    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (activeTab) await reinitForTab(activeTab, 'panel-init');
+    // 서버 연결에 실패한 상태에서 get-tab-session을 부르면 createSession이 ensureOpenCodeServer를
+    // 즉시 한 번 더 돌려 Native Messaging 재시도를 중복 실행한다. 연결된 경우에만 탭 세션을 초기화한다.
+    if (serverConnected) {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (activeTab) await reinitForTab(activeTab, 'panel-init');
+    }
   }
 
-  async function loadWorkingDirectory() {
+  async function loadWorkingDirectory({ allowDefaultProbe = true } = {}) {
     try {
       const result = await sendMessageToBackground('get-working-directory');
       if (result.directory) {
         updateWorkingFolderDisplay(result.directory);
-      } else {
+      } else if (allowDefaultProbe) {
         const def = await sendMessageToBackground('get-default-directory');
         defaultWorkingDir = def.directory || '';
         updateWorkingFolderDisplay(defaultWorkingDir, true);

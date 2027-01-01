@@ -203,3 +203,32 @@ test('host 업데이트 안내는 확장 버전이 아니라 MIN_HOST_VERSION(ho
   const old = await bg.send({ action: 'check-host-version' });
   assert.equal(old.state, 'outdated');
 });
+
+test('host start 실패 응답에 diagnostic이 있으면(WSL/Windows 탐색 소진) 바깥 NativeMsg 재시도를 반복하지 않는다', async (t) => {
+  let startCalls = 0;
+  // 비어 있는 임시 포트를 하나 잡았다 닫아 기존 서버가 없게 한다
+  const tmp = await startMockOpencode();
+  const unusedPort = tmp.port;
+  await tmp.close();
+
+  const bg = await loadBackground({
+    port: unusedPort,
+    local: MODEL,
+    nativeMessage: (msg) => {
+      if (msg.action === 'start') {
+        startCalls++;
+        return {
+          status: 'error',
+          error: 'opencode를 찾을 수 없음 (Windows/WSL 모두 확인)',
+          diagnostic: { windowsPath: { checked: true, found: false }, wsl: { checked: true, found: false, strategies: [] } },
+        };
+      }
+      return { status: 'error', error: 'Unknown action' };
+    }
+  });
+  t.after(() => bg.cleanup());
+
+  const init = await bg.send({ action: 'init-server' });
+  assert.equal(init.success, false);
+  assert.equal(startCalls, 1, 'host가 이미 내부 재시도를 마친 탐색 실패는 1회로 끝낸다');
+});

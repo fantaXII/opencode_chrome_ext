@@ -113,8 +113,11 @@ function Find-WslOpenCode {
         "bash -c '. `"`$HOME/.nvm/nvm.sh`" 2>/dev/null; which opencode 2>/dev/null'",
         "bash -ilc 'which opencode 2>/dev/null'"
     )
+    $first = $true
     foreach ($wslArgs in $strategies) {
-        $r = Invoke-WslCommand -Arguments $wslArgs
+        # 첫 호출은 WSL2 콜드 부팅(systemd 대기 포함)을 감당해야 하므로 45초, 응답 후에는 15초
+        $r = Invoke-WslCommand -Arguments $wslArgs -TimeoutMs $(if ($first) { 45000 } else { 15000 })
+        $first = $false
         # wsl.exe 자체 오류(배포판 없음 등)는 종료 코드 -1이고 메시지가 stdout에 UTF-16LE로 나온다.
         # 이 경우 다른 전략도 같은 결과이므로 끝낸다.
         # 시간 초과도 끝낸다: WSL이 없는 PC의 wsl.exe 스텁에서 전략마다 15초씩 기다리지 않도록.

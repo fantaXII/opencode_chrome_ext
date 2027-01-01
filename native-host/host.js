@@ -239,6 +239,17 @@ function findWindowsOpenCode(diagnostic) {
 // 아예 찾지 않았다.
 const WSL_EXE_FAILURE = new Set([4294967295, -1]);
 
+// WSL2 콜드 부팅(커널 + 마운트 + systemd 10초 초과 대기)은 15초를 넘길 수 있다.
+// 부팅 도중 spawnSync 타임아웃으로 wsl.exe를 강제 종료하면 WSL 내부 init(InteropServer)이
+// Broken pipe(SIGABRT)로 크래시해 이후 모든 호출이 Wsl/Service/E_UNEXPECTED로 연쇄 실패한다.
+// 그래서 WSL이 아직 응답하지 않은 첫 호출은 넉넉히 기다리고(45초), 한 번이라도 응답하면
+// 이후 전략은 짧은 제한(15초)을 쓴다. 서비스/타임아웃 실패는 같은 회차의 다른 전략을 이어서
+// 때리지 않고, 깨진 배포판이 자동 언마운트(idle ~8~12초)될 수 있게 12초 쉬고 1회만 재시도한다.
+const WSL_COLD_TIMEOUT_MS = 45000;
+const WSL_WARM_TIMEOUT_MS = 15000;
+const WSL_RETRY_DELAY_MS = 2000;
+const WSL_SERVICE_RETRY_DELAY_MS = 12000;
+
 // wsl.exe 자체 실패일 때만 UTF-16LE로 읽는다. 성공한 실행에 wsl.exe 안내문(UTF-16LE)이 앞에
 // 붙어도 리눅스 출력(UTF-8) 경로가 깨지지 않도록, 그 외에는 UTF-8로 읽고 NUL만 지운다.
 function decodeWslOutput(buf, asUtf16) {
@@ -252,7 +263,7 @@ function decodeWslOutput(buf, asUtf16) {
  * - 'found': stdout 마지막 줄이 절대 경로('/'로 시작)
  * - 'final': 리눅스 쪽이 정상 실행돼 "없음"(종료 코드 0이 아님)으로 답했다. 다시 해도 같다.
  * - 'no-wsl': wsl.exe가 없거나(ENOENT) 배포판이 없음. WSL 탐색 전체를 끝낸다.
- * - 'transient': 시간 초과·실행 오류·그 밖의 wsl.exe 자체 오류, 또는 종료 코드 0인데 경로가
+ * - 'transient': 시간 초과·실행 오류·그 밖의 wsl.exe 자체 오류(serviceError=true), 또는 종료 코드 0인데 경로가
  *   없음(세 전략 모두 없으면 0이 아닌 코드로 끝나므로 출력이 유실된 것으로 본다. WSL 초기화 지연).
  */
 function interpretWslResult(result) {
@@ -260,25 +271,35 @@ function interpretWslResult(result) {
   const stdout = decodeWslOutput(result.stdout, wslFailed);
   const stderr = decodeWslOutput(result.stderr, wslFailed);
   const message = `${stdout}\n${stderr}`.trim().substring(0, 300);
-  if (result.error) return { kind: result.error.code === 'ENOENT' ? 'no-wsl' : 'transient', path: null, message: result.error.message };
-  if (result.status === null) return { kind: 'transient', path: null, message };
+  if (result.error) {
+    const noWsl = result.error.code === 'ENOENT';
+    return { kind: noWsl ? 'no-wsl' : 'transient', serviceError: !noWsl, path: null, message: result.error.message };
+  }
+  if (result.status === null) return { kind: 'transient', serviceError: true, path: null, message };
   if (wslFailed) {
     const noDistro = /WSL_E_DEFAULT_DISTRO_NOT_FOUND|WSL_E_DISTRO_NOT_FOUND|no installed distributions/i.test(message);
-    return { kind: noDistro ? 'no-wsl' : 'transient', path: null, message };
+    return { kind: noDistro ? 'no-wsl' : 'transient', serviceError: !noDistro, path: null, message };
   }
   const lines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
   const last = lines[lines.length - 1] || '';
   // 탐색 셸의 PATH(`env | grep ^PATH=`). nvm 등으로 찾은 opencode는 실행할 때도 이 PATH가 있어야 node를 찾는다.
   const pathLine = lines.filter(l => l.startsWith('PATH=')).pop();
   const pathEnv = pathLine ? pathLine.slice(5) : null;
-  if (last.startsWith('/')) return { kind: 'found', path: last, pathEnv, message };
-  return { kind: result.status === 0 ? 'transient' : 'final', path: null, message };
+  if (last.startsWith('/')) return { kind: 'found', serviceError: false, path: last, pathEnv, message };
+  return { kind: result.status === 0 ? 'transient' : 'final', serviceError: false, path: null, message };
 }
 
-// WSL (3가지 전략). 일시적 실패가 있었을 때만 최대 3회까지 다시 시도한다.
+// WSL (3가지 전략). 일시적 실패가 있었을 때만 다시 시도한다.
 // 예전에는 "opencode 없음"이라는 확실한 답에도 3회 × 3전략을 반복해, Windows에만 opencode가
 // 있는 사용자는 Windows를 찾기 전에 수십 초를 기다렸다.
-async function findWslOpenCode(diagnostic) {
+async function findWslOpenCode(diagnostic, opts = {}) {
+  const run = opts.run || ((args, timeout) => spawnSync('wsl.exe', args, { timeout }));
+  const sleep = opts.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
+  const coldTimeoutMs = opts.coldTimeoutMs ?? WSL_COLD_TIMEOUT_MS;
+  const warmTimeoutMs = opts.warmTimeoutMs ?? WSL_WARM_TIMEOUT_MS;
+  const retryDelayMs = opts.retryDelayMs ?? WSL_RETRY_DELAY_MS;
+  const serviceRetryDelayMs = opts.serviceRetryDelayMs ?? WSL_SERVICE_RETRY_DELAY_MS;
+
   diagnostic.wsl.checked = true;
   const wslStrategies = [
     ['bash', '-c', 'test -x "$HOME/.opencode/bin/opencode" && echo "$HOME/.opencode/bin/opencode"'],
@@ -291,15 +312,23 @@ async function findWslOpenCode(diagnostic) {
 
   // 확실히 없다고 답한 전략은 다음 회차에서 건너뛴다.
   const pending = new Set(wslStrategies.map((_, i) => i));
+  let wslWarmed = false;
+  let serviceErrorCount = 0;
+
   for (let attempt = 1; attempt <= 3 && pending.size; attempt++) {
+    let hitServiceError = false;
+
     for (const si of [...pending]) {
+      const timeout = wslWarmed ? warmTimeoutMs : coldTimeoutMs;
       let kind;
+      let serviceError = false;
       try {
-        fileLog('DEBUG', `findOpenCodePath: WSL strategy ${si + 1}/${wslStrategies.length}, attempt ${attempt}/3...`);
+        fileLog('DEBUG', `findOpenCodePath: WSL strategy ${si + 1}/${wslStrategies.length}, attempt ${attempt}/3 (timeout=${timeout}ms)...`);
         // encoding 없이 Buffer로 받아 UTF-8(리눅스 출력)/UTF-16LE(wsl.exe 오류)를 구분한다.
-        const result = spawnSync('wsl.exe', wslStrategies[si], { timeout: 15000 });
+        const result = run(wslStrategies[si], timeout);
         const r = interpretWslResult(result);
         kind = r.kind;
+        serviceError = !!r.serviceError;
         const wslPath = r.path;
         const stderr = r.message.substring(0, 200);
 
@@ -313,6 +342,7 @@ async function findWslOpenCode(diagnostic) {
         }
       } catch (error) {
         kind = 'transient';
+        serviceError = true;
         diagnostic.wsl.strategies.push({ id: si + 1, attempt, found: false, stderr: error.message, exitCode: null, kind });
         fileLog('WARN', `findOpenCodePath: WSL s${si + 1}/a${attempt} exception: ${error.message}`);
       }
@@ -321,12 +351,28 @@ async function findWslOpenCode(diagnostic) {
         fileLog('INFO', 'findOpenCodePath: WSL not available - skipping WSL search');
         return null;
       }
+      if (serviceError) {
+        // wsl.exe 자체 오류(Wsl/Service/E_UNEXPECTED)나 시간 초과(ETIMEDOUT)는 같은 회차의
+        // 다른 전략을 이어서 때려도 똑같이 실패하고 오히려 WSL 자동 복구(언마운트)를 방해한다.
+        wslWarmed = false;
+        hitServiceError = true;
+        serviceErrorCount++;
+        break;
+      }
+      // 리눅스 명령이 실제로 실행돼 응답했다 → WSL은 이미 깨어 있음
+      wslWarmed = true;
       if (kind === 'final') pending.delete(si);
     }
 
-    if (pending.size && attempt < 3) {
-      fileLog('DEBUG', `findOpenCodePath: Retrying ${pending.size} WSL strategy(ies) in 2s...`);
-      await new Promise(resolve => setTimeout(resolve, 2000));
+    if (!pending.size) break;
+    if (hitServiceError && serviceErrorCount >= 2) {
+      fileLog('WARN', 'findOpenCodePath: WSL service/timeout error persisted after recovery retry - giving up WSL search');
+      break;
+    }
+    if (attempt < 3) {
+      const delay = hitServiceError ? serviceRetryDelayMs : retryDelayMs;
+      fileLog('DEBUG', `findOpenCodePath: Retrying ${pending.size} WSL strategy(ies) in ${delay}ms...`);
+      await sleep(delay);
     }
   }
 
@@ -1078,7 +1124,7 @@ async function handleMessage(message) {
 
     case 'get-home-dir': {
       try {
-        const result = spawnSync('wsl.exe', ['sh', '-c', 'echo $HOME'], { encoding: 'utf8', timeout: 3000 });
+        const result = spawnSync('wsl.exe', ['sh', '-c', 'echo $HOME'], { encoding: 'utf8', timeout: 8000 });
         // 배포판이 없거나 WSL이 실패하면 깨진 오류 문자열이 작업 폴더 기본값이 되지 않도록 한다.
         const wslHome = wslStdout(result).trim();
         if (wslHome.startsWith('/')) return { status: 'success', directory: wslHome };
@@ -1251,5 +1297,5 @@ if (require.main === module) {
   main();
 } else {
   // 검증용(require로 불러올 때는 main 루프를 돌리지 않는다)
-  module.exports = { normalizeProxy, buildProxyEnv, parseSsListener, isManagedListener, parseProxyEnviron, maskProxyValue, mapMntToWslPath, resolveWorkingDirectory, mergeWindowsPath, parseRegistryPathOutput, windowsKnownOpenCodeDirs, withWindowsPath, windowsSpawnCommand, interpretWslResult, wslStdout, buildWslPath, wslSpawnArgs, earlyExitMessage, withServerPassword, maskServerSecret, generateServerPassword, getServerInfo };
+  module.exports = { normalizeProxy, buildProxyEnv, parseSsListener, isManagedListener, parseProxyEnviron, maskProxyValue, mapMntToWslPath, resolveWorkingDirectory, mergeWindowsPath, parseRegistryPathOutput, windowsKnownOpenCodeDirs, withWindowsPath, windowsSpawnCommand, interpretWslResult, findWslOpenCode, WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_RETRY_DELAY_MS, WSL_SERVICE_RETRY_DELAY_MS, wslStdout, buildWslPath, wslSpawnArgs, earlyExitMessage, withServerPassword, maskServerSecret, generateServerPassword, getServerInfo };
 }

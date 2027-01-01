@@ -744,6 +744,9 @@ async function startServerWithNativeMessaging(preferredPort = DEFAULT_PORT) {
       const diagStr = response.diagnostic ? ` | diagnostic: ${JSON.stringify(response.diagnostic)}` : '';
       debugLog('ERROR', `NativeMsg: host error - ${response.error}${diagStr}`);
       console.error(`[startServerWithNativeMessaging] 실패 - status=${response.status}, error=${response.error}`);
+      // diagnostic이 있으면 host가 이미 WSL(콜드 부팅 대기·복구 재시도 포함)·Windows 탐색을 모두 마친 결과다.
+      // 바깥에서 2초 간격으로 다시 호출하면 깨진 WSL 인스턴스의 자동 언마운트를 방해하고 대기 시간만 배로 늘린다.
+      if (response.diagnostic) return null;
     } catch (error) {
       // Chrome 레벨 Native Messaging 에러 (연결 자체 실패)
       debugLog('ERROR', `NativeMsg: Chrome error attempt ${attempt}/${MAX_RETRIES} - ${error.message}`);

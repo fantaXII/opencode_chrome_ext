@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const {
-  mergeWindowsPath, parseRegistryPathOutput, windowsKnownOpenCodeDirs, withWindowsPath, windowsSpawnCommand, interpretWslResult, wslStdout, buildWslPath, wslSpawnArgs, earlyExitMessage,
+  mergeWindowsPath, parseRegistryPathOutput, windowsKnownOpenCodeDirs, withWindowsPath, windowsSpawnCommand, interpretWslResult, findWslOpenCode, WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_RETRY_DELAY_MS, WSL_SERVICE_RETRY_DELAY_MS, wslStdout, buildWslPath, wslSpawnArgs, earlyExitMessage,
 } = createRequire(import.meta.url)('../native-host/host.js');
 
 test('PATH 합치기: 빈 항목·대소문자/끝 역슬래시만 다른 중복 제거, 앞쪽 우선', () => {
@@ -165,4 +165,97 @@ test('시작 중 종료: 종료 코드와 출력 마지막 줄을 오류 문구�
     "opencode 프로세스가 시작 중에 종료됨 (code=127): /usr/bin/env: 'node': No such file or directory",
   );
   assert.equal(earlyExitMessage(null, 'SIGKILL', ''), 'opencode 프로세스가 시작 중에 종료됨 (signal=SIGKILL)');
+});
+
+test('WSL interpretWslResult: serviceError는 ETIMEDOUT·status=null·wsl.exe 서비스 오류일 때만 true', () => {
+  assert.equal(interpretWslResult({ error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }), status: null }).serviceError, true);
+  assert.equal(interpretWslResult({ status: null, stdout: u8(''), stderr: u8('') }).serviceError, true);
+  assert.equal(interpretWslResult({ status: 4294967295, stdout: u16('오류 코드: Wsl/Service/E_UNEXPECTED\r\n'), stderr: Buffer.alloc(0) }).serviceError, true);
+
+  assert.equal(interpretWslResult({ error: Object.assign(new Error('no'), { code: 'ENOENT' }), status: null }).serviceError, false);
+  assert.equal(interpretWslResult({ status: 4294967295, stdout: u16('WSL_E_DEFAULT_DISTRO_NOT_FOUND\r\n'), stderr: Buffer.alloc(0) }).serviceError, false);
+  assert.equal(interpretWslResult({ status: 0, stdout: u8(''), stderr: u8('') }).serviceError, false);
+  assert.equal(interpretWslResult({ status: 1, stdout: u8(''), stderr: u8('') }).serviceError, false);
+  assert.equal(interpretWslResult({ status: 0, stdout: u8('/usr/bin/opencode\n'), stderr: u8('') }).serviceError, false);
+});
+
+const emptyDiag = () => ({
+  windowsPath: { checked: false, found: false, error: null },
+  wsl: { checked: false, found: false, strategies: [] },
+});
+
+test('WSL 콜드 부팅: 첫 호출은 45초 타임아웃, 응답 확인 뒤 다음 전략은 15초 타임아웃으로 찾는다', async () => {
+  const timeouts = [];
+  const sleeps = [];
+  const results = [
+    { status: 1, stdout: u8(''), stderr: u8('') }, // s1: 공식 경로 없음 (final, WSL 깨어남)
+    { status: 0, stdout: u8('PATH=/home/u/.nvm/v24/bin:/usr/bin\n/home/u/.nvm/v24/bin/opencode\n'), stderr: u8('') }, // s2: nvm 발견
+  ];
+  const diag = emptyDiag();
+  const found = await findWslOpenCode(diag, {
+    run: (_args, timeout) => { timeouts.push(timeout); return results.shift(); },
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
+  assert.equal(found?.path, '/home/u/.nvm/v24/bin/opencode');
+  assert.equal(found?.pathEnv, '/home/u/.nvm/v24/bin:/usr/bin');
+  assert.deepEqual(timeouts, [WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS]);
+  assert.deepEqual(sleeps, []);
+});
+
+test('WSL 서비스 오류(E_UNEXPECTED): 같은 회차의 s2·s3를 연타하지 않고 12초 대기 후 콜드 타임아웃으로 복구한다', async () => {
+  const calls = [];
+  const sleeps = [];
+  const results = [
+    { status: 4294967295, stdout: u16('오류입니다.\r\n오류 코드: Wsl/Service/E_UNEXPECTED\r\n'), stderr: Buffer.alloc(0) },
+    { status: 1, stdout: u8(''), stderr: u8('') },
+    { status: 0, stdout: u8('/home/u/.nvm/bin/opencode\n'), stderr: u8('') },
+  ];
+  const diag = emptyDiag();
+  const found = await findWslOpenCode(diag, {
+    run: (args, timeout) => { calls.push({ cmd: args[2], timeout }); return results.shift(); },
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
+  assert.equal(found?.path, '/home/u/.nvm/bin/opencode');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map(c => c.timeout), [WSL_COLD_TIMEOUT_MS, WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS]);
+  assert.deepEqual(sleeps, [WSL_SERVICE_RETRY_DELAY_MS]);
+  assert.deepEqual(diag.wsl.strategies.map(s => [s.id, s.attempt, s.kind]), [[1, 1, 'transient'], [1, 2, 'final'], [2, 2, 'found']]);
+});
+
+test('WSL 타임아웃·서비스 오류 지속 시 최대 2회(호출 2번)만 시도하고 즉시 종료한다', async () => {
+  const timeouts = [];
+  const sleeps = [];
+  const results = [
+    { error: Object.assign(new Error('spawnSync wsl.exe ETIMEDOUT'), { code: 'ETIMEDOUT' }), status: null },
+    { status: 4294967295, stdout: u16('오류 코드: Wsl/Service/E_UNEXPECTED\r\n'), stderr: Buffer.alloc(0) },
+  ];
+  const diag = emptyDiag();
+  const found = await findWslOpenCode(diag, {
+    run: (_args, timeout) => { timeouts.push(timeout); return results.shift(); },
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
+  assert.equal(found, null);
+  assert.deepEqual(timeouts, [WSL_COLD_TIMEOUT_MS, WSL_COLD_TIMEOUT_MS]);
+  assert.deepEqual(sleeps, [WSL_SERVICE_RETRY_DELAY_MS]);
+  assert.equal(diag.wsl.strategies.length, 2);
+});
+
+test('WSL 리눅스 일시적 출력 유실(exit 0, 빈 출력)은 기존처럼 2초 간격으로 최대 3회 재시도한다', async () => {
+  const timeouts = [];
+  const sleeps = [];
+  const diag = emptyDiag();
+  const found = await findWslOpenCode(diag, {
+    run: (_args, timeout) => {
+      timeouts.push(timeout);
+      // s1만 출력 유실, s2·s3는 final
+      return diag.wsl.strategies.length % 3 === 0 || timeouts.length > 3
+        ? { status: 0, stdout: u8(''), stderr: u8('') }
+        : { status: 1, stdout: u8(''), stderr: u8('') };
+    },
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
+  assert.equal(found, null);
+  // a1: s1(45s, empty→warm), s2(15s, final), s3(15s, final) / a2: s1(15s) / a3: s1(15s)
+  assert.deepEqual(timeouts, [WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS]);
+  assert.deepEqual(sleeps, [WSL_RETRY_DELAY_MS, WSL_RETRY_DELAY_MS]);
 });
