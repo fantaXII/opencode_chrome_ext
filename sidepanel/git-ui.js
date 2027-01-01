@@ -19,6 +19,7 @@
   ];
 
   const GIT_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="8" r="3"/><path d="M6 9v6M18 11c0 4-3 5-12 5"/></svg>';
+  const GIT_CHIP_ICON_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="8" r="3"/><path d="M6 9v6M18 11c0 4-3 5-12 5"/></svg>';
   const CHAT_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
 
   let lib = null;
@@ -31,6 +32,8 @@
     getWorkingDir: () => '',
     getLang: () => 'ko',
     openChatWithDraft: () => {},
+    openFolderPicker: () => {},
+    browseFolder: () => {},
     toast: () => {},
     beforeToggle: () => {},
     saveScrollTop: () => 0,
@@ -41,6 +44,7 @@
   let dom = null;
   let state = {
     isGit: false,
+    unsupported: false,
     active: false,
     directory: '',
     root: '',
@@ -74,6 +78,7 @@
   let searchTimer = null;
   let pendingRestore = null; // 분리·복귀·전환 시 Git 화면 상태를 이어받기 위한 대기 스냅샷(메타 폴백)
   let hydratedDirectory = null; // 직전 핸드오프 스냅샷으로 이미 복원한 저장소 경로(같은 폴더 checkWorkspace 재조회 생략)
+  let guidePopoverOpen = false;
 
   function sameGitDir(a, b) {
     const norm = (s) => String(s || '').trim().replace(/[\\/]+$/, '').toLowerCase();
@@ -134,6 +139,8 @@
     const toggleIcon = document.getElementById('git-toggle-icon');
     const toggleLabel = document.getElementById('git-toggle-label');
     const chatDot = document.getElementById('git-chat-dot');
+    const guidePopover = document.getElementById('git-guide-popover');
+    const branchChip = document.getElementById('working-folder-git-chip');
     const view = document.getElementById('git-view');
     const branchSelect = document.getElementById('git-branch-select');
     const allBtn = document.getElementById('git-all-btn');
@@ -150,7 +157,21 @@
 
     if (!toggleBtn || !view) return null;
 
-    toggleBtn.addEventListener('click', () => toggle());
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggle();
+    });
+    if (branchChip) {
+      branchChip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.isGit) open();
+      });
+    }
+    document.addEventListener('click', (e) => {
+      if (guidePopoverOpen && !toggleWrapper?.contains(e.target)) {
+        closeGuidePopover();
+      }
+    });
     refreshBtn.addEventListener('click', () => refreshAll());
     allBtn.addEventListener('click', () => {
       state.allBranches = !state.allBranches;
@@ -189,23 +210,98 @@
 
     return {
       appContainer, toggleWrapper, toggleBtn, toggleIcon, toggleLabel, chatDot,
+      guidePopover, branchChip,
       view, branchSelect, allBtn, refreshBtn, searchInput, repoPathEl,
       errorBox, changesSection, commitsSection, commitsCount, commitsList,
       loadMoreBtn, detailPane
     };
   }
 
+  function renderGuidePopover() {
+    if (!dom?.guidePopover) return;
+    dom.guidePopover.replaceChildren();
+
+    const title = el('div', 'git-guide-title');
+    const iconWrap = el('span', 'git-toggle-icon');
+    iconWrap.innerHTML = GIT_ICON_SVG;
+    title.append(iconWrap, el('span', '', t('Git 히스토리 · AI 리뷰')));
+
+    const desc = el(
+      'p',
+      'git-guide-desc',
+      t('현재 작업 폴더는 Git 저장소가 아닙니다. Git 저장소 폴더를 선택하면 커밋 그래프, 변경사항 Diff, AI 코드 리뷰를 바로 볼 수 있습니다.')
+    );
+
+    const actions = el('div', 'git-guide-actions');
+    const selectBtn = el('button', 'git-guide-btn primary', t('작업 폴더 선택'));
+    selectBtn.type = 'button';
+    selectBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeGuidePopover();
+      deps.openFolderPicker();
+    });
+
+    const browseBtn = el('button', 'git-guide-btn', t('폴더 찾아보기…'));
+    browseBtn.type = 'button';
+    browseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeGuidePopover();
+      deps.browseFolder();
+    });
+
+    actions.append(selectBtn, browseBtn);
+    dom.guidePopover.append(title, desc, actions);
+  }
+
+  function openGuidePopover() {
+    if (!dom?.guidePopover || state.unsupported) return;
+    deps.beforeToggle();
+    renderGuidePopover();
+    guidePopoverOpen = true;
+    dom.guidePopover.classList.remove('hidden');
+    dom.toggleBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeGuidePopover() {
+    if (!guidePopoverOpen) return;
+    guidePopoverOpen = false;
+    dom?.guidePopover?.classList.add('hidden');
+    dom?.toggleBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  function updateBranchChip() {
+    if (!dom?.branchChip) return;
+    if (!state.isGit || state.unsupported) {
+      dom.branchChip.classList.add('hidden');
+      dom.branchChip.replaceChildren();
+      return;
+    }
+    const branchText = state.branch || 'HEAD';
+    dom.branchChip.innerHTML = GIT_CHIP_ICON_SVG;
+    dom.branchChip.appendChild(el('span', 'working-folder-git-chip-name', branchText));
+    const label = t('Git 히스토리 보기 ({branch})', { branch: branchText });
+    dom.branchChip.title = label;
+    dom.branchChip.setAttribute('aria-label', label);
+    dom.branchChip.classList.remove('hidden');
+  }
+
   function updateToggleButton() {
     if (!dom) return;
-    dom.toggleWrapper.classList.toggle('hidden', !state.isGit && !state.active);
+    // 구버전 Native Host(미지원)일 때만 숨기고, 일반 비-Git 폴더에서도 버튼을 노출해 발견성을 높인다.
+    dom.toggleWrapper.classList.toggle('hidden', state.unsupported);
     dom.toggleBtn.classList.toggle('is-git-active', state.active);
+    dom.toggleBtn.classList.toggle('is-git-unavailable', !state.isGit && !state.active);
     dom.toggleIcon.innerHTML = state.active ? CHAT_ICON_SVG : GIT_ICON_SVG;
     dom.toggleLabel.textContent = state.active ? 'Chat' : 'Git';
-    const label = state.active ? t('채팅으로 돌아가기') : t('Git 히스토리 보기');
+    const label = state.active
+      ? t('채팅으로 돌아가기')
+      : (state.isGit ? t('Git 히스토리 보기') : t('Git 저장소 폴더를 선택하면 히스토리·Diff·AI 리뷰를 볼 수 있습니다'));
     dom.toggleBtn.title = label;
     dom.toggleBtn.setAttribute('aria-label', label);
     dom.toggleBtn.setAttribute('aria-pressed', String(state.active));
+    if (state.isGit || state.active) closeGuidePopover();
     updateChatDot();
+    updateBranchChip();
   }
 
   function updateChatDot() {
@@ -875,6 +971,7 @@
       state.statusData = res;
       if (res.branch) state.branch = res.branch;
       state.detached = !!res.detached;
+      updateBranchChip();
     } else {
       state.statusData = null;
     }
@@ -947,6 +1044,7 @@
 
   function open() {
     if (!dom || !state.isGit || state.active) return;
+    closeGuidePopover();
     deps.beforeToggle();
     state.savedChatScrollTop = deps.saveScrollTop();
     state.active = true;
@@ -966,6 +1064,7 @@
   function close() {
     pendingRestore = null;
     hydratedDirectory = null;
+    closeGuidePopover();
     if (!dom || !state.active) return;
     state.active = false;
     state.chatActivity = null;
@@ -976,8 +1075,27 @@
   }
 
   function toggle() {
-    if (state.active) close();
-    else open();
+    if (state.active) {
+      close();
+    } else if (state.isGit) {
+      open();
+    } else if (guidePopoverOpen) {
+      closeGuidePopover();
+    } else {
+      openGuidePopover();
+    }
+  }
+
+  function openOrGuide() {
+    if (state.unsupported) {
+      deps.toast(t('Native Host를 최신 버전으로 업데이트하면 Git 히스토리를 볼 수 있습니다.'));
+      return;
+    }
+    if (state.isGit) {
+      open();
+    } else {
+      openGuidePopover();
+    }
   }
 
   /**
@@ -1234,6 +1352,7 @@
 
     const isGit = !!res?.isGit;
     const resolvedDir = res?.directory || directory || '';
+    state.unsupported = res?.unsupported === true;
     state.isGit = isGit;
     state.directory = resolvedDir;
     state.root = res?.root || '';
@@ -1296,6 +1415,10 @@
   }
 
   function handleEscape() {
+    if (guidePopoverOpen) {
+      closeGuidePopover();
+      return true;
+    }
     if (!state.active) return false;
     if (state.selectedItem) {
       clearDetail();
@@ -1308,6 +1431,7 @@
   function resetForDisconnected() {
     state.isGit = false;
     state.checkError = null;
+    closeGuidePopover();
     clearDetail();
     if (state.active) close();
     updateToggleButton();
@@ -1315,6 +1439,7 @@
 
   function refreshLanguage() {
     updateToggleButton();
+    if (guidePopoverOpen) renderGuidePopover();
     if (!state.active) return;
     if (state.checkError) renderErrorBox(state.checkError);
     renderChangesSection();
@@ -1339,9 +1464,12 @@
     init,
     checkWorkspace,
     open,
+    openOrGuide,
     close,
+    closeGuidePopover,
     toggle,
     isActive: () => state.active,
+    isGuideOpen: () => guidePopoverOpen,
     captureViewState,
     captureDataSnapshot,
     restoreFromSnapshot,

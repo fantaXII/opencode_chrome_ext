@@ -2070,6 +2070,50 @@ button, select, input, textarea {
   min-width: 0;
 }
 
+.working-folder-wrapper.editing .working-folder-git-chip {
+  display: none;
+}
+
+.working-folder-git-chip {
+  flex: 0 1 auto;
+  max-width: 116px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 7px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 0.15s, color 0.15s;
+}
+
+.working-folder-git-chip svg {
+  flex-shrink: 0;
+}
+
+.working-folder-git-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.working-folder-git-chip:hover {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.working-folder-git-chip.hidden {
+  display: none;
+}
+
 .working-folder-edit-btn {
   width: 22px;
   height: 22px;
@@ -3705,6 +3749,78 @@ button, select, input, textarea {
   position: relative;
   gap: 5px;
   padding: 0 10px;
+}
+
+.git-toggle-btn.is-git-unavailable {
+  opacity: 0.62;
+}
+
+.git-toggle-btn.is-git-unavailable:hover:not(:disabled) {
+  opacity: 0.95;
+}
+
+.git-guide-popover {
+  width: 268px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-guide-popover.hidden {
+  display: none;
+}
+
+.git-guide-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.git-guide-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.git-guide-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.git-guide-btn {
+  flex: 1;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.git-guide-btn:hover {
+  background: var(--bg-tertiary);
+}
+
+.git-guide-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.git-guide-btn.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .git-toggle-icon {

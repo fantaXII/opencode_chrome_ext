@@ -122,6 +122,7 @@ I18N.ready.then(function() {
     { id: 'local.resume', slash: '/resume', title: 'Resume',    description: t('/sessions와 동일'),            hasArg: false },
     { id: 'local.model', slash: '/model', title: 'Model',       description: t('모델 변경 <model-name>'),       hasArg: true  },
     { id: 'local.wd',    slash: '/wd',    title: 'Working Dir', description: t('작업 디렉토리 변경 <path>'),    hasArg: true  },
+    { id: 'local.git',   slash: '/git',   title: 'Git',         description: t('Git 히스토리·변경사항 보기'),   hasArg: false },
     { id: 'local.extlog', slash: '/ext-log', title: 'Extension Log', description: t('확장 디버그 로그 표시·복사 (문제 신고 시 첨부)'), hasArg: false },
     { id: 'local.exit',  slash: '/exit',  title: 'Exit',        description: t('사이드패널 닫기 (대화는 /sessions로 다시 열 수 있음)'), hasArg: false },
   ];
@@ -1146,6 +1147,7 @@ I18N.ready.then(function() {
     if (viewModeDropdown.classList.contains('hidden')) {
       mcpDropdown.classList.add('hidden');
       settingsDropdown.classList.add('hidden');
+      GitUI.closeGuidePopover();
       closeModelDropdown();
       closeFolderDropdown();
       renderViewModeDropdown();
@@ -1232,6 +1234,7 @@ I18N.ready.then(function() {
 
   function enterEditMode() {
     workingFolderInput.value = currentWorkingDir || defaultWorkingDir;
+    workingFolderWrapper.classList.add('editing');
     folderIcon.classList.add('hidden');
     workingFolderDisplay.classList.add('hidden');
     workingFolderEditBtn.classList.add('hidden');
@@ -1242,6 +1245,7 @@ I18N.ready.then(function() {
 
   function exitEditMode() {
     workingFolderInput.classList.add('hidden');
+    workingFolderWrapper.classList.remove('editing');
     folderIcon.classList.remove('hidden');
     workingFolderDisplay.classList.remove('hidden');
     workingFolderEditBtn.classList.remove('hidden');
@@ -3330,6 +3334,7 @@ mindmap
       { id: 'local.resume', slash: '/resume', title: 'Resume',    description: t('/sessions와 동일'),              hasArg: false },
       { id: 'local.model', slash: '/model', title: 'Model',       description: t('모델 변경 <model-name>'),         hasArg: true  },
       { id: 'local.wd',    slash: '/wd',    title: 'Working Dir', description: t('작업 디렉토리 변경 <path>'),      hasArg: true  },
+      { id: 'local.git',   slash: '/git',   title: 'Git',         description: t('Git 히스토리·변경사항 보기'),     hasArg: false },
       { id: 'local.exit',  slash: '/exit',  title: 'Exit',        description: t('사이드패널 닫기 (대화는 /sessions로 다시 열 수 있음)'), hasArg: false },
     ];
     try {
@@ -3773,8 +3778,19 @@ mindmap
     if (isServerTransitioning() || workingDirBusy) return;
     if (!message && attachedFiles.length === 0) return;
 
+    const lowerCmd = message.trim().toLowerCase();
+    // /git은 상단 Git 버튼과 동일하게 응답 중에도 바로 전환·안내할 수 있다.
+    if (lowerCmd === '/git') {
+      messageInput.value = '';
+      messageInput.style.height = 'auto';
+      hideCommandDropdown();
+      updateSendButtonState();
+      GitUI.openOrGuide();
+      return;
+    }
+
     // 응답 중: 서버 큐에 대기 메시지로 보낸다(현재 응답이 끝나면 모델이 이어서 처리). 명령은 응답이 끝난 뒤에만.
-    if (isLoading && message.trim().toLowerCase() !== '/ext-log') {
+    if (isLoading && lowerCmd !== '/ext-log') {
       if (message.startsWith('/')) {
         showToast(t('응답 중에는 명령을 실행할 수 없습니다. 끝난 뒤 다시 시도하세요.'));
         return;
@@ -3785,7 +3801,7 @@ mindmap
     }
 
     if (message.startsWith('/')) {
-      if (message.trim().toLowerCase() === '/ext-log') {
+      if (lowerCmd === '/ext-log') {
         addUserMessage(message);
         messageInput.value = '';
         messageInput.style.height = 'auto';
@@ -4155,6 +4171,7 @@ mindmap
     if (isConnecting) {
       mcpDropdown.classList.add('hidden');
       settingsDropdown.classList.add('hidden');
+      GitUI.closeGuidePopover();
       closeViewModeDropdown();
     }
     updateViewModeButton();
@@ -5166,6 +5183,7 @@ mindmap
     e.stopPropagation();
     if (settingsDropdown.classList.contains('hidden')) {
       mcpDropdown.classList.add('hidden');
+      GitUI.closeGuidePopover();
       closeViewModeDropdown();
       if (!restartBusy) mcpActionStatus = null;
       settingsDropdown.classList.remove('hidden');
@@ -5184,6 +5202,7 @@ mindmap
     e.stopPropagation();
     if (mcpDropdown.classList.contains('hidden')) {
       settingsDropdown.classList.add('hidden');
+      GitUI.closeGuidePopover();
       closeViewModeDropdown();
       if (!restartBusy) mcpActionStatus = null; // 지난 재시작 결과 문구는 열 때 지운다
       renderMcpDropdown();
@@ -7127,6 +7146,8 @@ mindmap
       messageInput.focus();
       messageInput.setSelectionRange(messageInput.value.length, messageInput.value.length);
     },
+    openFolderPicker: () => openFolderDropdown(),
+    browseFolder: () => folderIcon.click(),
     toast: showToast,
     beforeToggle: () => {
       mcpDropdown.classList.add('hidden');
@@ -7146,7 +7167,7 @@ mindmap
     isConnected: () => connectionStatus === 'connected',
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !GitUI.isActive()) return;
+    if (e.key !== 'Escape' || (!GitUI.isActive() && !GitUI.isGuideOpen())) return;
     if (!mermaidModal.classList.contains('hidden')) return;
     if (!document.getElementById('confirm-dialog').classList.contains('hidden')) return;
     if (!document.getElementById('debug-dialog').classList.contains('hidden')) return;
