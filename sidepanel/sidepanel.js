@@ -578,7 +578,7 @@ I18N.ready.then(function() {
     sendBtn.disabled = !messageInput.value.trim() && attachedFiles.length === 0;
   }
 
-  async function init() {
+  async function init({ forceReconnect = false } = {}) {
     // 분리 화면 등록은 서버 연결과 분리해 먼저 실행한다(서버가 꺼져 있어도 출처 바·⤡·초안이 즉시 동작).
     // "다시 연결"로 init()이 재호출되어도 중복 등록하지 않는다.
     if (isDetachedView && !detachedRegistered) {
@@ -586,27 +586,48 @@ I18N.ready.then(function() {
       if (!ok) return;
     }
 
-    updateConnectionStatus('connecting');
+    // 이미 background가 서버에 연결돼 있으면(별도 탭/창 분리·복귀·탭 전환 직후 등)
+    // "OpenCode server connecting..." 전체 오버레이를 띄우지 않고 곧바로 이어받는다.
+    let fastState = null;
+    if (!forceReconnect) {
+      try {
+        const st = await sendMessageToBackground('get-server-state');
+        if (st?.restarting) {
+          updateConnectionStatus('restarting');
+        } else if (st?.available && st.port) {
+          fastState = st;
+        }
+      } catch {}
+    }
+
+    let delayedConnectingTimer = null;
+    if (fastState) {
+      hideNativeHostGuide();
+      updateConnectionStatus('connected');
+      setRuntimeBadge(fastState.runtime || null, fastState.apiVersion || null);
+      // 혹시 그사이 서버가 죽어 init-server가 재기동에 들어가면 300ms 뒤 자연스럽게 연결 중 화면을 띄운다.
+      delayedConnectingTimer = setTimeout(() => {
+        if (connectionStatus !== 'restarting') updateConnectionStatus('connecting');
+      }, 300);
+    } else if (connectionStatus !== 'restarting') {
+      updateConnectionStatus('connecting');
+    }
+
     // 연결 전에는 저장된 작업 폴더만 표시하고 get-default-directory(wsl.exe 호출)는 생략한다.
     // WSL 콜드 부팅과 겹쳐 짧은 타임아웃(get-home-dir)으로 wsl.exe를 끊는 레이스를 막기 위함이다.
     loadWorkingDirectory({ allowDefaultProbe: false });
 
     let serverConnected = false;
     try {
-      const serverState = await sendMessageToBackground('init-server');
+      const serverState = await sendMessageToBackground('init-server', forceReconnect ? { force: true } : {});
+      if (delayedConnectingTimer) { clearTimeout(delayedConnectingTimer); delayedConnectingTimer = null; }
 
       if (serverState.success && serverState.available) {
         serverConnected = true;
         hideNativeHostGuide();
         updateConnectionStatus('connected');
-        refreshRuntimeBadge();
+        if (!fastState || !fastState.runtime) refreshRuntimeBadge();
         checkHostVersionAndGuide();
-        await loadModels();
-        await loadCommandCatalog();
-        await loadAgents();
-        await loadMcpStatus();
-        if (!currentWorkingDir) await loadWorkingDirectory();
-        refreshHud();
       } else if (serverState.reason === 'native-host-missing') {
         showNativeHostGuide();
       } else if (serverState.reason === 'host-outdated') {
@@ -621,6 +642,7 @@ I18N.ready.then(function() {
         updateConnectionStatus('disconnected');
       }
     } catch (error) {
+      if (delayedConnectingTimer) { clearTimeout(delayedConnectingTimer); delayedConnectingTimer = null; }
       console.error('초기화 실패:', error);
       updateConnectionStatus('error');
     }
@@ -628,18 +650,30 @@ I18N.ready.then(function() {
     // 서버 연결에 실패한 상태에서 get-tab-session을 부르면 createSession이 ensureOpenCodeServer를
     // 즉시 한 번 더 돌려 Native Messaging 재시도를 중복 실행한다. 연결된 경우에만 탭 세션을 초기화한다.
     if (serverConnected) {
-      if (isDetachedView) {
-        await restoreDetachedSession();
-      } else {
-        let targetTab = null;
-        if (typeof initialPanelTabId === 'number') {
-          try { targetTab = await chrome.tabs.get(initialPanelTabId); } catch {}
+      // 세션 복원과 모델 목록 조회를 병렬 실행해 분리/복귀 직후 대화가 바로 나타나게 한다.
+      // 명령·에이전트·MCP 목록과 HUD는 세션 복원 끝의 refreshWorkingDirectory()/refreshHud()가
+      // 세션 작업 폴더 기준으로 한 번만 정확히 조회한다.
+      const restoreSessionTask = (async () => {
+        if (isDetachedView) {
+          await restoreDetachedSession();
+        } else {
+          let targetTab = null;
+          if (typeof initialPanelTabId === 'number') {
+            try { targetTab = await chrome.tabs.get(initialPanelTabId); } catch {}
+          }
+          if (!targetTab) {
+            const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+            targetTab = activeTab || null;
+          }
+          if (targetTab) await reinitForTab(targetTab, 'panel-init');
         }
-        if (!targetTab) {
-          const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-          targetTab = activeTab || null;
-        }
-        if (targetTab) await reinitForTab(targetTab, 'panel-init');
+      })();
+      await Promise.all([loadModels(), restoreSessionTask]);
+      if (!currentSessionId) {
+        await Promise.all([loadCommandCatalog(), loadAgents(), loadMcpStatus()]);
+        if (!currentWorkingDir) await loadWorkingDirectory({ fromSession: true });
+        else GitUI.checkWorkspace({ sessionId: null, directory: currentWorkingDir, fromSession: true });
+        refreshHud();
       }
     }
     updateViewModeButton();
@@ -680,25 +714,33 @@ I18N.ready.then(function() {
     const text = messageInput.value || '';
     const attachments = attachedFiles.slice();
     const agentName = availableAgents[currentAgentIndex]?.name || null;
-    if (!text && attachments.length === 0 && !agentName) return null;
-    return { text, attachments, agentName };
+    const gitView = GitUI.captureViewState();
+    if (!text && attachments.length === 0 && !agentName && !gitView) return null;
+    return gitView ? { text, attachments, agentName, gitView } : { text, attachments, agentName };
   }
 
-  function applyViewDraft(draft) {
-    if (!draft || typeof draft !== 'object') return;
-    if (typeof draft.text === 'string' && draft.text) {
-      messageInput.value = draft.text;
-      messageInput.dispatchEvent(new Event('input'));
-    }
-    if (Array.isArray(draft.attachments) && draft.attachments.length > 0) {
-      for (const path of draft.attachments) {
-        if (typeof path === 'string' && !attachedFiles.includes(path)) attachedFiles.push(path);
+  function applyViewDraft(draft, gitSnapshot = null, mermaidCache = null) {
+    if (mermaidCache) hydrateMermaidCache(mermaidCache);
+    if (draft && typeof draft === 'object') {
+      if (typeof draft.text === 'string' && draft.text) {
+        messageInput.value = draft.text;
+        messageInput.dispatchEvent(new Event('input'));
       }
-      renderAttachments();
+      if (Array.isArray(draft.attachments) && draft.attachments.length > 0) {
+        for (const path of draft.attachments) {
+          if (typeof path === 'string' && !attachedFiles.includes(path)) attachedFiles.push(path);
+        }
+        renderAttachments();
+      }
+      if (typeof draft.agentName === 'string' && draft.agentName) {
+        pendingDraftAgentName = draft.agentName;
+        applyPendingDraftAgent();
+      }
     }
-    if (typeof draft.agentName === 'string' && draft.agentName) {
-      pendingDraftAgentName = draft.agentName;
-      applyPendingDraftAgent();
+    if (gitSnapshot?.active && gitSnapshot.isGit) {
+      GitUI.restoreFromSnapshot(gitSnapshot);
+    } else if (draft?.gitView?.active) {
+      GitUI.scheduleRestore(draft.gitView);
     }
     updateSendButtonState();
   }
@@ -815,7 +857,9 @@ I18N.ready.then(function() {
         sessionId: currentSessionId,
         sourceTitle: detachedSourceTitle || pageBarTitle?.textContent || '',
         sourceUrl: currentPageUrl || '',
-        draft: collectViewDraft()
+        draft: collectViewDraft(),
+        gitSnapshot: GitUI.captureDataSnapshot(),
+        mermaidCache: captureMermaidCacheSnapshot()
       });
       if (!res?.success) {
         showToast(t('분리 보기 열기에 실패했습니다: {error}', { error: t(res?.error || 'unknown') }));
@@ -834,11 +878,13 @@ I18N.ready.then(function() {
     if (!(await ensureTransferAllowed())) return;
     const targetTabId = currentTabId;
     const draft = collectViewDraft();
+    const gitSnapshot = GitUI.captureDataSnapshot();
+    const mermaidCache = captureMermaidCacheSnapshot();
 
     // ① 먼저 redock-commit 전송(await 없음 — activeTabs 선채움 + User Gesture 유지)
     // ② 동기 setOptions(panelOptions)
     // ③ 동기 sidePanel.open({ tabId })
-    const commitPromise = sendMessageToBackground('redock-commit', { draft });
+    const commitPromise = sendMessageToBackground('redock-commit', { draft, gitSnapshot, mermaidCache });
     let openPromise;
     try {
       chrome.sidePanel.setOptions(panelOptions(targetTabId)).catch(() => {});
@@ -872,7 +918,11 @@ I18N.ready.then(function() {
         { okText: t('원본 탭으로 이동 후 이 창 닫기'), cancelText: t('닫기') }
       );
       if (moveAndClose) {
-        await sendMessageToBackground('redock-commit', { draft: collectViewDraft() }).catch(() => {});
+        await sendMessageToBackground('redock-commit', {
+          draft: collectViewDraft(),
+          gitSnapshot: GitUI.captureDataSnapshot(),
+          mermaidCache: captureMermaidCacheSnapshot()
+        }).catch(() => {});
         try {
           const tab = await chrome.tabs.get(targetTabId);
           await chrome.tabs.update(targetTabId, { active: true });
@@ -924,7 +974,9 @@ I18N.ready.then(function() {
     detachedSourceTitle = entry.sourceTitle || '';
     syncDetachedUrl();
     setPageBar(entry.sourceTitle || '', entry.sourceUrl || '', { expand: false });
-    if (reg.draft) applyViewDraft(reg.draft);
+    if (reg.draft || reg.gitSnapshot || reg.mermaidCache) {
+      applyViewDraft(reg.draft, reg.gitSnapshot, reg.mermaidCache);
+    }
     updateViewModeButton();
     return true;
   }
@@ -1117,18 +1169,18 @@ I18N.ready.then(function() {
     }
   });
 
-  async function loadWorkingDirectory({ allowDefaultProbe = true } = {}) {
+  async function loadWorkingDirectory({ allowDefaultProbe = true, fromSession = false } = {}) {
     try {
       const result = await sendMessageToBackground('get-working-directory');
       if (result.directory) {
         updateWorkingFolderDisplay(result.directory);
-        GitUI.checkWorkspace({ sessionId: currentSessionId, directory: result.directory });
+        GitUI.checkWorkspace({ sessionId: currentSessionId, directory: result.directory, fromSession });
       } else if (allowDefaultProbe) {
         const def = await sendMessageToBackground('get-default-directory');
         defaultWorkingDir = def.directory || '';
         updateWorkingFolderDisplay(defaultWorkingDir, true);
         if (defaultWorkingDir) {
-          GitUI.checkWorkspace({ sessionId: currentSessionId, directory: defaultWorkingDir });
+          GitUI.checkWorkspace({ sessionId: currentSessionId, directory: defaultWorkingDir, fromSession });
         }
       }
     } catch (e) {}
@@ -1158,7 +1210,7 @@ I18N.ready.then(function() {
     loadMcpStatus();
     loadCommandCatalog();
     loadAgents();
-    GitUI.checkWorkspace({ sessionId: sid, directory: resolvedDir });
+    GitUI.checkWorkspace({ sessionId: sid, directory: resolvedDir, fromSession: true });
   }
 
   function updateWorkingFolderDisplay(dir, isDefault = false) {
@@ -1627,7 +1679,9 @@ I18N.ready.then(function() {
       }
       if (result.success) {
         currentSessionId = result.sessionId;
-        if (result.draft) applyViewDraft(result.draft);
+        if (result.draft || result.gitSnapshot || result.mermaidCache) {
+          applyViewDraft(result.draft, result.gitSnapshot, result.mermaidCache);
+        }
         if (result.isNew) {
           if (tab.title) addPageContextMessage(tab.title, tab.url);
         } else {
@@ -4152,7 +4206,7 @@ mindmap
   logBtn.addEventListener('click', () => showDebugLog());
 
   retryBtn.addEventListener('click', () => {
-    init();
+    init({ forceReconnect: true });
   });
 
   // mode: 'missing'(host 미설치) | 'outdated'(설치됐지만 필요한 버전(required = MIN_HOST_VERSION)보다 낮음)
@@ -4190,7 +4244,7 @@ mindmap
   guideRetryBtn.addEventListener('click', () => {
     hostGuideDismissed = false;
     hideNativeHostGuide();
-    init();
+    init({ forceReconnect: true });
   });
 
   guideDismissBtn.addEventListener('click', () => {
@@ -4199,11 +4253,19 @@ mindmap
   });
 
   // 서버 연결에 성공한 뒤 설치된 host가 확장 버전보다 낮으면 업데이트를 안내한다.
+  // 같은 브라우저 세션에서 이미 최신(ok)으로 확인된 경우 분리/복귀마다 Native Host 프로세스를 다시 띄우지 않는다.
   async function checkHostVersionAndGuide() {
     if (hostGuideDismissed) return;
     try {
+      const extVersion = chrome.runtime.getManifest()?.version || '';
+      const cached = await chrome.storage.session.get('hostVersionOkFor').catch(() => ({}));
+      if (extVersion && cached?.hostVersionOkFor === extVersion) return;
       const res = await sendMessageToBackground('check-host-version');
-      if (res.state === 'outdated') showNativeHostGuide('outdated', res.hostVersion, res.required);
+      if (res.state === 'ok' && extVersion) {
+        chrome.storage.session.set({ hostVersionOkFor: extVersion }).catch(() => {});
+      } else if (res.state === 'outdated') {
+        showNativeHostGuide('outdated', res.hostVersion, res.required);
+      }
     } catch {}
   }
 
@@ -6164,6 +6226,45 @@ mindmap
     while (mermaidRenderCache.size > MERMAID_CACHE_MAX) {
       const oldestKey = mermaidRenderCache.keys().next().value;
       mermaidRenderCache.delete(oldestKey);
+    }
+  }
+
+  // 창 분리·복귀·전환 시 이미 그려둔 Mermaid SVG를 새 창으로 넘겨 mermaid.min.js(3.5MB) 재로드·재렌더링을 생략한다.
+  // 최신(LRU 뒤쪽) 항목부터 최대 2MB까지만 담는다.
+  function captureMermaidCacheSnapshot() {
+    if (mermaidRenderCache.size === 0) return null;
+    const MAX_BYTES = 2 * 1024 * 1024;
+    const entries = [...mermaidRenderCache.entries()];
+    const picked = [];
+    let totalBytes = 0;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, entry] = entries[i];
+      if (!entry || entry.status !== 'done' || !entry.svg) continue;
+      const size = key.length + entry.svg.length;
+      if (totalBytes + size > MAX_BYTES) continue;
+      totalBytes += size;
+      picked.push([key, { svg: entry.svg, theme: entry.theme || getMermaidTheme() }]);
+    }
+    if (picked.length === 0) return null;
+    picked.reverse(); // LRU 순서 유지
+    return picked;
+  }
+
+  function hydrateMermaidCache(snapshot) {
+    if (!Array.isArray(snapshot) || snapshot.length === 0) return;
+    for (const pair of snapshot) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const [key, val] = pair;
+      if (typeof key !== 'string' || !key || !val || typeof val.svg !== 'string') continue;
+      // DOM에 들어가기 전에 받는 쪽에서도 새니타이즈를 보장한다.
+      const cleanSvg = sanitizeMermaidSvg(val.svg);
+      if (!cleanSvg || !cleanSvg.includes('<svg')) continue;
+      setMermaidCache(key, {
+        status: 'done',
+        svg: cleanSvg,
+        promise: Promise.resolve(),
+        theme: val.theme === 'dark' ? 'dark' : 'default'
+      });
     }
   }
 

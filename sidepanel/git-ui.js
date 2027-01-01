@@ -61,6 +61,7 @@
     selectedItem: null, // { type: 'commit', hash } | { type: 'working', mode, filePath, origPath, status }
     detailData: null,
     detailLoading: false,
+    workingDiffEntry: null, // 현재 열려 있는 working 파일 Diff 캐시(창 전환 시 재사용)
     expandedDiffKey: null, // commit detail 안에서 펼쳐진 파일 key
     diffCache: new Map(), // key -> { loading?, diff?, binary?, truncated?, error? }
     chatActivity: null, // null | 'complete' | 'attention'
@@ -71,6 +72,15 @@
   let loadSeq = 0;
   let detailSeq = 0;
   let searchTimer = null;
+  let pendingRestore = null; // 분리·복귀·전환 시 Git 화면 상태를 이어받기 위한 대기 스냅샷(메타 폴백)
+  let hydratedDirectory = null; // 직전 핸드오프 스냅샷으로 이미 복원한 저장소 경로(같은 폴더 checkWorkspace 재조회 생략)
+
+  function sameGitDir(a, b) {
+    const norm = (s) => String(s || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+    const na = norm(a);
+    const nb = norm(b);
+    return Boolean(na && nb && na === nb);
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -187,7 +197,7 @@
 
   function updateToggleButton() {
     if (!dom) return;
-    dom.toggleWrapper.classList.toggle('hidden', !state.isGit);
+    dom.toggleWrapper.classList.toggle('hidden', !state.isGit && !state.active);
     dom.toggleBtn.classList.toggle('is-git-active', state.active);
     dom.toggleIcon.innerHTML = state.active ? CHAT_ICON_SVG : GIT_ICON_SVG;
     dom.toggleLabel.textContent = state.active ? 'Chat' : 'Git';
@@ -246,6 +256,7 @@
     state.selectedItem = null;
     state.detailData = null;
     state.detailLoading = false;
+    state.workingDiffEntry = null;
     state.expandedDiffKey = null;
     setDetailVisible(false);
     if (dom) dom.detailPane.replaceChildren();
@@ -758,7 +769,7 @@
     dom.detailPane.appendChild(scrollWrap);
   }
 
-  async function openCommitDetail(hash) {
+  async function openCommitDetail(hash, { restoreExpandedDiffKey = null } = {}) {
     const seq = ++detailSeq;
     state.selectedItem = { type: 'commit', hash };
     state.detailLoading = true;
@@ -777,7 +788,66 @@
     state.detailData = res?.status === 'success'
       ? { commit: res.commit, files: res.files || [], filesTruncated: !!res.filesTruncated }
       : { error: res?.error || '커밋 정보를 불러오지 못했습니다.' };
+
+    let diffFileToLoad = null;
+    if (restoreExpandedDiffKey && state.detailData?.commit && Array.isArray(state.detailData.files)) {
+      const matched = state.detailData.files.find((f) => `commit:${state.detailData.commit.hash}:${f.path}` === restoreExpandedDiffKey);
+      if (matched) {
+        state.expandedDiffKey = restoreExpandedDiffKey;
+        diffFileToLoad = matched;
+      }
+    }
     renderCommitDetailPane();
+
+    if (diffFileToLoad) {
+      await fetchDiff(restoreExpandedDiffKey, {
+        mode: 'commit',
+        hash: state.detailData.commit.hash,
+        filePath: diffFileToLoad.path,
+        origPath: diffFileToLoad.origPath
+      });
+      if (seq === detailSeq && state.selectedItem?.type === 'commit' && state.selectedItem.hash === hash && state.expandedDiffKey === restoreExpandedDiffKey) {
+        renderCommitDetailPane();
+      }
+    }
+  }
+
+  function renderWorkingDetailPane(mode, file, diffEntry) {
+    if (!dom) return;
+    setDetailVisible(true);
+    dom.detailPane.replaceChildren();
+
+    const topBar = el('div', 'git-detail-topbar');
+    const backBtn = el('button', 'git-back-btn', t('← 목록'));
+    backBtn.type = 'button';
+    backBtn.addEventListener('click', () => clearDetail());
+
+    const reviewBtn = el('button', 'git-ask-btn', t('💬 리뷰 요청'));
+    reviewBtn.type = 'button';
+    reviewBtn.addEventListener('click', () => {
+      const lang = deps.getLang();
+      const draft = lang === 'en'
+        ? `Please review the current uncommitted changes in \`${file.path}\`.`
+        : `현재 커밋되지 않은 \`${file.path}\` 파일의 변경사항을 리뷰해줘.`;
+      close();
+      deps.openChatWithDraft(draft);
+    });
+
+    topBar.append(backBtn, reviewBtn);
+    dom.detailPane.appendChild(topBar);
+
+    const scrollWrap = el('div', 'git-detail-scroll');
+    const head = el('div', 'git-working-diff-head');
+    const modeLabel = mode === 'staged' ? t('스테이지됨') : mode === 'untracked' ? t('추적 안 됨') : t('수정됨');
+    head.appendChild(el('span', `git-status-badge ${statusBadgeClass(file.status)}`, statusBadgeLabel(file.status)));
+    head.appendChild(el('span', 'git-working-diff-path', file.origPath ? `${file.origPath} → ${file.path}` : file.path));
+    head.appendChild(el('span', 'git-working-diff-mode', modeLabel));
+    scrollWrap.appendChild(head);
+
+    const diffContainer = el('div', 'git-working-diff-body');
+    renderDiffContent(diffContainer, diffEntry);
+    scrollWrap.appendChild(diffContainer);
+    dom.detailPane.appendChild(scrollWrap);
   }
 
   async function openWorkingFileDiff(mode, file) {
@@ -785,51 +855,15 @@
     state.selectedItem = { type: 'working', mode, filePath: file.path, origPath: file.origPath, status: file.status };
     state.detailData = null;
     state.detailLoading = false;
+    state.workingDiffEntry = { loading: true };
     highlightSelectedRow();
-    setDetailVisible(true);
-
-    const renderWorkingPane = (diffEntry) => {
-      if (!dom) return;
-      dom.detailPane.replaceChildren();
-
-      const topBar = el('div', 'git-detail-topbar');
-      const backBtn = el('button', 'git-back-btn', t('← 목록'));
-      backBtn.type = 'button';
-      backBtn.addEventListener('click', () => clearDetail());
-
-      const reviewBtn = el('button', 'git-ask-btn', t('💬 리뷰 요청'));
-      reviewBtn.type = 'button';
-      reviewBtn.addEventListener('click', () => {
-        const lang = deps.getLang();
-        const draft = lang === 'en'
-          ? `Please review the current uncommitted changes in \`${file.path}\`.`
-          : `현재 커밋되지 않은 \`${file.path}\` 파일의 변경사항을 리뷰해줘.`;
-        close();
-        deps.openChatWithDraft(draft);
-      });
-
-      topBar.append(backBtn, reviewBtn);
-      dom.detailPane.appendChild(topBar);
-
-      const scrollWrap = el('div', 'git-detail-scroll');
-      const head = el('div', 'git-working-diff-head');
-      const modeLabel = mode === 'staged' ? t('스테이지됨') : mode === 'untracked' ? t('추적 안 됨') : t('수정됨');
-      head.appendChild(el('span', `git-status-badge ${statusBadgeClass(file.status)}`, statusBadgeLabel(file.status)));
-      head.appendChild(el('span', 'git-working-diff-path', file.origPath ? `${file.origPath} → ${file.path}` : file.path));
-      head.appendChild(el('span', 'git-working-diff-mode', modeLabel));
-      scrollWrap.appendChild(head);
-
-      const diffContainer = el('div', 'git-working-diff-body');
-      renderDiffContent(diffContainer, diffEntry);
-      scrollWrap.appendChild(diffContainer);
-      dom.detailPane.appendChild(scrollWrap);
-    };
 
     const cacheKey = `work:${mode}:${file.path}:${Date.now()}`;
-    renderWorkingPane({ loading: true });
+    renderWorkingDetailPane(mode, file, state.workingDiffEntry);
     const entry = await fetchDiff(cacheKey, { mode, filePath: file.path, origPath: file.origPath });
     if (seq !== detailSeq) return;
-    renderWorkingPane(entry);
+    state.workingDiffEntry = entry;
+    renderWorkingDetailPane(mode, file, entry);
   }
 
   async function loadStatus() {
@@ -930,6 +964,8 @@
   }
 
   function close() {
+    pendingRestore = null;
+    hydratedDirectory = null;
     if (!dom || !state.active) return;
     state.active = false;
     state.chatActivity = null;
@@ -945,9 +981,246 @@
   }
 
   /**
-   * 현재 작업 폴더가 Git 저장소인지 확인하고 상단 Git 버튼과 상태를 갱신한다.
+   * 현재 Git 화면 상태 스냅샷을 반환한다(채팅 화면이면 null).
+   * 분리·복귀·전환 시 viewDraft에 함께 실어 원래 보던 Git 화면을 그대로 복원하는 데 쓴다.
    */
-  async function checkWorkspace({ sessionId = null, directory = '', force = false } = {}) {
+  function captureViewState() {
+    if (!state.active) return null;
+    return {
+      active: true,
+      selectedBranch: state.selectedBranch || '',
+      allBranches: Boolean(state.allBranches),
+      searchQuery: state.searchQuery || '',
+      changesCollapsed: Boolean(state.changesCollapsed),
+      selectedItem: state.selectedItem ? { ...state.selectedItem } : null,
+      expandedDiffKey: state.expandedDiffKey || null,
+    };
+  }
+
+  /**
+   * 이미 메모리에 불러와 둔 Git 화면 데이터 전체 스냅샷(창 분리·복귀·전환 시 재조회 생략용).
+   * diffCache는 메모리 보호를 위해 최대 30개·2MB까지만 담는다.
+   */
+  function captureDataSnapshot() {
+    if (!state.active || !state.isGit || state.loadingList) return null;
+    const diffEntries = [];
+    let totalBytes = 0;
+    const MAX_DIFF_ENTRIES = 30;
+    const MAX_DIFF_BYTES = 2 * 1024 * 1024;
+    for (const [key, val] of state.diffCache) {
+      if (!val || val.loading) continue;
+      if (diffEntries.length >= MAX_DIFF_ENTRIES) break;
+      const size = typeof val.diff === 'string' ? val.diff.length : 0;
+      if (totalBytes + size > MAX_DIFF_BYTES) continue;
+      totalBytes += size;
+      diffEntries.push([key, { ...val }]);
+    }
+    return {
+      active: true,
+      isGit: true,
+      directory: state.directory,
+      root: state.root,
+      branch: state.branch,
+      detached: state.detached,
+      branches: Array.isArray(state.branches) ? state.branches.map((b) => ({ ...b })) : [],
+      selectedBranch: state.selectedBranch || '',
+      allBranches: Boolean(state.allBranches),
+      searchQuery: state.searchQuery || '',
+      checkError: state.checkError ? { ...state.checkError } : null,
+      statusData: state.statusData || null,
+      changesCollapsed: Boolean(state.changesCollapsed),
+      commits: Array.isArray(state.commits) ? state.commits.slice() : [],
+      hasMore: Boolean(state.hasMore),
+      isEmpty: Boolean(state.isEmpty),
+      selectedItem: state.selectedItem ? { ...state.selectedItem } : null,
+      detailData: (!state.detailLoading && state.detailData) ? state.detailData : null,
+      workingDiffEntry: (state.workingDiffEntry && !state.workingDiffEntry.loading) ? { ...state.workingDiffEntry } : null,
+      expandedDiffKey: state.expandedDiffKey || null,
+      diffCache: diffEntries,
+    };
+  }
+
+  /**
+   * 이전 창에서 넘겨받은 Git 데이터 스냅샷으로 git 재조회 없이 즉시 화면을 복원한다.
+   */
+  async function restoreFromSnapshot(snapshot) {
+    if (!dom || !snapshot || snapshot.active !== true || !snapshot.isGit) return false;
+    pendingRestore = null;
+    hydratedDirectory = snapshot.directory || snapshot.root || '';
+    deps.beforeToggle();
+
+    state.isGit = true;
+    state.directory = snapshot.directory || '';
+    state.root = snapshot.root || '';
+    state.branch = snapshot.branch || '';
+    state.detached = Boolean(snapshot.detached);
+    state.branches = Array.isArray(snapshot.branches) ? snapshot.branches.slice() : [];
+    state.selectedBranch = typeof snapshot.selectedBranch === 'string' ? snapshot.selectedBranch : '';
+    state.allBranches = Boolean(snapshot.allBranches);
+    state.searchQuery = typeof snapshot.searchQuery === 'string' ? snapshot.searchQuery : '';
+    state.checkError = snapshot.checkError || null;
+    state.statusData = snapshot.statusData || null;
+    state.changesCollapsed = Boolean(snapshot.changesCollapsed);
+    state.commits = Array.isArray(snapshot.commits) ? snapshot.commits.slice() : [];
+    state.hasMore = Boolean(snapshot.hasMore);
+    state.isEmpty = Boolean(snapshot.isEmpty);
+    state.loadingList = false;
+    state.loadingMore = false;
+    state.selectedItem = snapshot.selectedItem ? { ...snapshot.selectedItem } : null;
+    state.detailData = snapshot.detailData || null;
+    state.detailLoading = false;
+    state.workingDiffEntry = snapshot.workingDiffEntry || null;
+    state.expandedDiffKey = snapshot.expandedDiffKey || null;
+    state.diffCache = new Map(Array.isArray(snapshot.diffCache) ? snapshot.diffCache : []);
+
+    if (dom.searchInput) dom.searchInput.value = state.searchQuery;
+    if (!state.active) {
+      state.savedChatScrollTop = deps.saveScrollTop();
+      state.active = true;
+      state.chatActivity = null;
+      dom.appContainer.classList.add('git-mode-active');
+      dom.view.classList.remove('hidden');
+    }
+    updateToggleButton();
+    updateToolbarState();
+
+    // lib/git-graph.mjs 로드 완료를 기다린 뒤(보통 1~2ms) 그래프·변경사항·상세를 git 호출 없이 즉시 렌더
+    await ready;
+    if (!state.active) return true; // 그 사이 사용자가 Chat으로 전환함
+
+    if (state.checkError) {
+      renderErrorBox(state.checkError);
+      dom.changesSection.classList.add('hidden');
+      dom.commitsList.replaceChildren();
+      return true;
+    }
+
+    renderErrorBox(null);
+    renderChangesSection();
+    renderCommitsList();
+
+    const item = state.selectedItem;
+    if (item?.type === 'commit' && item.hash) {
+      if (state.detailData) {
+        renderCommitDetailPane();
+        // 펼쳐둔 파일 Diff가 캐시 상한으로 빠졌을 때만 단건 보충 조회
+        if (state.expandedDiffKey && !state.diffCache.has(state.expandedDiffKey) && state.detailData?.commit) {
+          const matched = (state.detailData.files || []).find(
+            (f) => `commit:${state.detailData.commit.hash}:${f.path}` === state.expandedDiffKey
+          );
+          if (matched) {
+            const key = state.expandedDiffKey;
+            await fetchDiff(key, {
+              mode: 'commit',
+              hash: state.detailData.commit.hash,
+              filePath: matched.path,
+              origPath: matched.origPath
+            });
+            if (state.active && state.selectedItem?.type === 'commit' && state.selectedItem.hash === item.hash && state.expandedDiffKey === key) {
+              renderCommitDetailPane();
+            }
+          }
+        }
+      } else {
+        openCommitDetail(item.hash, { restoreExpandedDiffKey: state.expandedDiffKey });
+      }
+    } else if (item?.type === 'working' && item.filePath) {
+      const fileObj = { path: item.filePath, origPath: item.origPath, status: item.status || 'M' };
+      if (state.workingDiffEntry) {
+        renderWorkingDetailPane(item.mode, fileObj, state.workingDiffEntry);
+      } else {
+        openWorkingFileDiff(item.mode, fileObj);
+      }
+    } else {
+      setDetailVisible(false);
+    }
+    return true;
+  }
+
+  function applyPendingRestoreNow(snapshot) {
+    if (!dom || !snapshot || !state.isGit) return;
+    deps.beforeToggle();
+    state.selectedBranch = typeof snapshot.selectedBranch === 'string' ? snapshot.selectedBranch : '';
+    state.allBranches = Boolean(snapshot.allBranches);
+    state.searchQuery = typeof snapshot.searchQuery === 'string' ? snapshot.searchQuery : '';
+    state.changesCollapsed = Boolean(snapshot.changesCollapsed);
+    if (dom.searchInput) dom.searchInput.value = state.searchQuery;
+
+    if (!state.active) {
+      state.savedChatScrollTop = deps.saveScrollTop();
+      state.active = true;
+      state.chatActivity = null;
+      dom.appContainer.classList.add('git-mode-active');
+      dom.view.classList.remove('hidden');
+    }
+    updateToggleButton();
+    updateToolbarState();
+
+    if (state.checkError) {
+      renderErrorBox(state.checkError);
+      dom.changesSection.classList.add('hidden');
+      dom.commitsList.replaceChildren();
+      return;
+    }
+
+    refreshAll();
+    const item = snapshot.selectedItem;
+    if (item?.type === 'commit' && item.hash) {
+      openCommitDetail(item.hash, { restoreExpandedDiffKey: snapshot.expandedDiffKey || null });
+    } else if (item?.type === 'working' && item.filePath) {
+      openWorkingFileDiff(item.mode, {
+        path: item.filePath,
+        origPath: item.origPath,
+        status: item.status || 'M'
+      });
+    }
+  }
+
+  /**
+   * 분리·복귀 직후 Git 화면을 복원하도록 예약한다.
+   * 채팅 화면 깜빡임을 막기 위해 Git 컨테이너를 먼저 표시하고, 세션의 git-check가 끝나면 데이터를 채운다.
+   */
+  function scheduleRestore(snapshot) {
+    if (!snapshot || snapshot.active !== true) return;
+    pendingRestore = snapshot;
+    state.selectedBranch = typeof snapshot.selectedBranch === 'string' ? snapshot.selectedBranch : '';
+    state.allBranches = Boolean(snapshot.allBranches);
+    state.searchQuery = typeof snapshot.searchQuery === 'string' ? snapshot.searchQuery : '';
+    state.changesCollapsed = Boolean(snapshot.changesCollapsed);
+    if (dom?.searchInput) dom.searchInput.value = state.searchQuery;
+
+    if (state.isGit) {
+      const snap = pendingRestore;
+      pendingRestore = null;
+      applyPendingRestoreNow(snap);
+      return;
+    }
+    if (dom && !state.active) {
+      state.active = true;
+      state.chatActivity = null;
+      dom.appContainer.classList.add('git-mode-active');
+      dom.view.classList.remove('hidden');
+      updateToggleButton();
+      updateToolbarState();
+    }
+  }
+
+  /**
+   * 현재 작업 폴더가 Git 저장소인지 확인하고 상단 Git 버튼과 상태를 갱신한다.
+   * fromSession: 세션 폴더가 확정된 뒤의 호출인지 여부(임시 기본 폴더 조회 단계에서는 pendingRestore를 소비하지 않는다).
+   */
+  async function checkWorkspace({ sessionId = null, directory = '', force = false, fromSession = false } = {}) {
+    // 방금 핸드오프 스냅샷으로 복원한 직후의 초기화 흐름에서는 같은 저장소라면 git-check 자체를 생략한다.
+    if (!force && hydratedDirectory !== null) {
+      if (!fromSession) return;
+      const expected = hydratedDirectory;
+      hydratedDirectory = null;
+      const targetDir = directory || deps.getWorkingDir() || '';
+      if (!targetDir || sameGitDir(targetDir, expected) || sameGitDir(targetDir, state.root)) {
+        return;
+      }
+    }
+
     const seq = ++checkSeq;
     const prevDir = state.directory;
     const res = await deps.sendMessage('git-check', {
@@ -955,6 +1228,9 @@
       directory: directory || deps.getWorkingDir()
     });
     if (seq !== checkSeq) return;
+
+    // 세션 폴더 확정 전의 임시 조회에서는 pendingRestore를 조기 소비하거나 Git 화면을 닫지 않는다.
+    if (pendingRestore && !fromSession) return;
 
     const isGit = !!res?.isGit;
     const resolvedDir = res?.directory || directory || '';
@@ -968,6 +1244,7 @@
       : null;
 
     if (!isGit) {
+      pendingRestore = null;
       state.branches = [];
       state.selectedBranch = '';
       state.commits = [];
@@ -975,6 +1252,15 @@
       clearDetail();
       if (state.active) close();
       updateToggleButton();
+      return;
+    }
+
+    if (pendingRestore) {
+      const snap = pendingRestore;
+      pendingRestore = null;
+      state.diffCache.clear();
+      clearDetail();
+      applyPendingRestoreNow(snap);
       return;
     }
 
@@ -1034,6 +1320,13 @@
     renderChangesSection();
     renderCommitsList();
     if (state.selectedItem?.type === 'commit') renderCommitDetailPane();
+    else if (state.selectedItem?.type === 'working' && state.workingDiffEntry) {
+      renderWorkingDetailPane(state.selectedItem.mode, {
+        path: state.selectedItem.filePath,
+        origPath: state.selectedItem.origPath,
+        status: state.selectedItem.status || 'M'
+      }, state.workingDiffEntry);
+    }
   }
 
   function init(nextDeps) {
@@ -1049,6 +1342,10 @@
     close,
     toggle,
     isActive: () => state.active,
+    captureViewState,
+    captureDataSnapshot,
+    restoreFromSnapshot,
+    scheduleRestore,
     notifyChatActivity,
     handleEscape,
     resetForDisconnected,

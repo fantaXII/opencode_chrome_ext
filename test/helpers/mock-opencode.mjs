@@ -9,6 +9,7 @@ export async function startMockOpencode({ password = null } = {}) {
   const clients = new Set();
   let eventSeq = 0;
   const state = {
+    healthChecks: 0,     // GET /global/health 요청 횟수
     aborts: [],          // POST /session/{id}/abort를 받은 sessionID
     prompts: [],         // prompt_async를 받은 sessionID
     promptBodies: [],    // prompt_async 요청 본문(JSON). 받은 순서대로
@@ -49,7 +50,7 @@ export async function startMockOpencode({ password = null } = {}) {
       res.end();
       return;
     }
-    if (p === '/global/health') return json(res, 200, { healthy: true, version: 'mock' });
+    if (p === '/global/health') { state.healthChecks += 1; return json(res, 200, { healthy: true, version: 'mock' }); }
     if (p === '/config') return json(res, 200, { model: 'mock/model' });
     if (p === '/global/event') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });

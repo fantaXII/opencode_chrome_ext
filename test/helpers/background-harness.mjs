@@ -163,7 +163,7 @@ function createChromeStub({
       const windowId = ++nextWindowId;
       const tabId = ++nextTabId;
       const tab = { id: tabId, windowId, url: opts.url || '', title: '', active: true };
-      const win = { id: windowId, type: opts.type || 'normal', width: opts.width, height: opts.height, left: opts.left, top: opts.top, tabs: [tab] };
+      const win = { id: windowId, type: opts.type || 'normal', focused: opts.focused, width: opts.width, height: opts.height, left: opts.left, top: opts.top, tabs: [tab] };
       tabsStore.set(tabId, tab);
       windowsStore.set(windowId, win);
       return { ...win, tabs: [{ ...tab }] };

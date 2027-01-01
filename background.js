@@ -115,8 +115,11 @@ let serverState = {
   version: null,
   checking: false,
   runtime: null, // 'wsl' | 'windows' | null(미확인) - 연결된 서버가 실제로 실행 중인 환경
-  apiVersion: null // 'v1' | 'v2' | null(미연결) - 연결된 서버의 API 버전(checkServerHealth가 판별)
+  apiVersion: null, // 'v1' | 'v2' | null(미연결) - 연결된 서버의 API 버전(checkServerHealth가 판별)
+  lastCheckedAt: 0 // 최근 health 확인 시각(ms) — 분리/복귀 시 불필요한 재탐색을 줄이는 Fast Path 기준
 };
+const SERVER_HEALTH_FRESH_MS = 15000;
+let _lastHealthCheck = { port: null, health: null, at: 0 };
 
 let nativeHostMissingFlag = false;
 let _probedCwdPort = null; // 이 포트에 대해 이미 refreshServerCwd를 시도했는지 추적
@@ -202,7 +205,14 @@ let stateReady = false;
 let persistPending = false;
 let popupBoundsTimer = null;
 let uiLang = 'ko';
-const redockSnapshots = new Map(); // viewTabId -> { entry, prevActive, draftSessionId }
+const redockSnapshots = new Map(); // viewTabId -> { entry, prevActive, draftSessionId, snapshotSessionId }
+// 방금 분리 생성한 팝업 탭 ID — 원본 사이드패널 닫힘으로 포커스가 원본 창으로 튈 때 등록 시점에 한 번 더 앞으로 올린다.
+const pendingPopupFocus = new Set();
+// 창 분리·복귀·전환 시 이미 로드한 Git 화면 데이터와 Mermaid SVG 캐시를 재조회/재렌더링 없이
+// 즉시 이어받기 위한 단기 메모리 핸드오프(sessionId -> { gitSnapshot, mermaidCache, at })
+const VIEW_HANDOFF_TTL_MS = 60_000;
+const MAX_VIEW_HANDOFFS = 10;
+const viewHandoffs = new Map();
 
 // detach-view / register-detached-view / redock-commit / redock-rollback 동시 요청 직렬화 큐
 let viewOps = Promise.resolve();
@@ -319,13 +329,48 @@ function refreshAllDetachedBadgeTitles() {
   }
 }
 
+function sanitizeGitViewState(raw) {
+  if (!raw || typeof raw !== 'object' || raw.active !== true) return null;
+  let selectedItem = null;
+  const item = raw.selectedItem;
+  if (item && typeof item === 'object') {
+    if (item.type === 'commit' && typeof item.hash === 'string' && /^[0-9a-f]{4,40}$/i.test(item.hash)) {
+      selectedItem = { type: 'commit', hash: item.hash };
+    } else if (
+      item.type === 'working' &&
+      (item.mode === 'staged' || item.mode === 'unstaged' || item.mode === 'untracked') &&
+      typeof item.filePath === 'string' && item.filePath
+    ) {
+      selectedItem = {
+        type: 'working',
+        mode: item.mode,
+        filePath: item.filePath.slice(0, 1024),
+        ...(typeof item.origPath === 'string' && item.origPath ? { origPath: item.origPath.slice(0, 1024) } : {}),
+        ...(typeof item.status === 'string' && item.status ? { status: item.status.slice(0, 8) } : {})
+      };
+    }
+  }
+  return {
+    active: true,
+    selectedBranch: typeof raw.selectedBranch === 'string' ? raw.selectedBranch.slice(0, 256) : '',
+    allBranches: Boolean(raw.allBranches),
+    searchQuery: typeof raw.searchQuery === 'string' ? raw.searchQuery.slice(0, 500) : '',
+    changesCollapsed: Boolean(raw.changesCollapsed),
+    selectedItem,
+    expandedDiffKey: typeof raw.expandedDiffKey === 'string' && raw.expandedDiffKey
+      ? raw.expandedDiffKey.slice(0, 1200)
+      : null
+  };
+}
+
 function sanitizeDraft(draft) {
   if (!draft || typeof draft !== 'object') return null;
   const text = typeof draft.text === 'string' ? draft.text : '';
   const attachments = Array.isArray(draft.attachments) ? draft.attachments.filter((x) => typeof x === 'string') : [];
   const agentName = typeof draft.agentName === 'string' && draft.agentName ? draft.agentName : null;
-  if (!text && attachments.length === 0 && !agentName) return null;
-  return { text, attachments, agentName };
+  const gitView = sanitizeGitViewState(draft.gitView);
+  if (!text && attachments.length === 0 && !agentName && !gitView) return null;
+  return gitView ? { text, attachments, agentName, gitView } : { text, attachments, agentName };
 }
 
 async function saveViewDraft(sessionId, draft) {
@@ -363,6 +408,63 @@ async function deleteViewDraft(sessionId) {
     delete store[sessionId];
     await chrome.storage.session.set({ [VIEW_DRAFTS_KEY]: store });
   } catch {}
+}
+
+function pruneExpiredViewHandoffs() {
+  const now = Date.now();
+  for (const [k, v] of viewHandoffs) {
+    if (now - v.at > VIEW_HANDOFF_TTL_MS) viewHandoffs.delete(k);
+  }
+  while (viewHandoffs.size > MAX_VIEW_HANDOFFS) {
+    const oldest = viewHandoffs.keys().next().value;
+    viewHandoffs.delete(oldest);
+  }
+}
+
+function sanitizeMermaidCacheHandoff(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const out = [];
+  let totalBytes = 0;
+  const MAX_ENTRIES = 50;
+  const MAX_BYTES = 2 * 1024 * 1024;
+  for (const pair of raw) {
+    if (out.length >= MAX_ENTRIES) break;
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const [key, val] = pair;
+    if (typeof key !== 'string' || !key || !val || typeof val !== 'object') continue;
+    if (typeof val.svg !== 'string' || !val.svg.includes('<svg')) continue;
+    const size = key.length + val.svg.length;
+    if (totalBytes + size > MAX_BYTES) continue;
+    totalBytes += size;
+    out.push([key, { svg: val.svg, theme: val.theme === 'dark' ? 'dark' : 'default' }]);
+  }
+  return out.length > 0 ? out : null;
+}
+
+function saveViewHandoff(sessionId, { gitSnapshot = null, mermaidCache = null } = {}) {
+  if (!sessionId) return false;
+  const validGit = (gitSnapshot && typeof gitSnapshot === 'object' && gitSnapshot.active === true && gitSnapshot.isGit)
+    ? gitSnapshot
+    : null;
+  const validMermaid = sanitizeMermaidCacheHandoff(mermaidCache);
+  if (!validGit && !validMermaid) return false;
+  pruneExpiredViewHandoffs();
+  viewHandoffs.delete(sessionId);
+  viewHandoffs.set(sessionId, { gitSnapshot: validGit, mermaidCache: validMermaid, at: Date.now() });
+  return true;
+}
+
+function consumeViewHandoff(sessionId) {
+  if (!sessionId) return { gitSnapshot: null, mermaidCache: null };
+  const entry = viewHandoffs.get(sessionId);
+  if (!entry) return { gitSnapshot: null, mermaidCache: null };
+  viewHandoffs.delete(sessionId);
+  if (Date.now() - entry.at > VIEW_HANDOFF_TTL_MS) return { gitSnapshot: null, mermaidCache: null };
+  return { gitSnapshot: entry.gitSnapshot || null, mermaidCache: entry.mermaidCache || null };
+}
+
+function deleteViewHandoff(sessionId) {
+  if (sessionId) viewHandoffs.delete(sessionId);
 }
 
 function buildDetachedViewUrl(mode, { sourceTabId, sessionId }) {
@@ -426,16 +528,17 @@ async function createPopupWindowWithBounds(url, existingPopupCount = 0) {
   if (typeof withOffset.left === 'number') withOffset.left += cascade;
   if (typeof withOffset.top === 'number') withOffset.top += cascade;
   try {
-    return await chrome.windows.create({ type: 'popup', url, ...withOffset });
+    return await chrome.windows.create({ type: 'popup', url, focused: true, ...withOffset });
   } catch {
     // 멀티 모니터 분리 등으로 좌표가 거부되면 크기만으로 1회 재시도한다.
-    return await chrome.windows.create({ type: 'popup', url, width: base.width, height: base.height });
+    return await chrome.windows.create({ type: 'popup', url, focused: true, width: base.width, height: base.height });
   }
 }
 
 function cleanupClosedDetachedView(viewTabId, reason = 'detached-view-closed') {
   const removed = removeView(detachedViews, viewTabId);
   redockSnapshots.delete(viewTabId);
+  pendingPopupFocus.delete(viewTabId);
   if (!removed) return false;
   if (!removed.sourceClosed && typeof removed.sourceTabId === 'number') {
     clearDetachedBadge(removed.sourceTabId);
@@ -643,14 +746,20 @@ async function checkServerHealth(port, { recover = true } = {}) {
       if (data?.healthy === true || typeof data?.version === 'string') {
         console.log(`[checkServerHealth] 포트 ${port} 성공 - version=${data.version}`);
         portApiVersions.set(port, 'v1');
-        return { available: true, version: data.version, apiVersion: 'v1' };
+        const ok = { available: true, version: data.version, apiVersion: 'v1' };
+        _lastHealthCheck = { port, health: ok, at: Date.now() };
+        if (serverState.available && serverState.port === port) serverState.lastCheckedAt = _lastHealthCheck.at;
+        return ok;
       }
       // opencode 2.x는 API를 /api/ 아래로 옮겼고, 예전 경로에는 웹 UI HTML을 200으로 준다.
       const v2 = await probeV2(ocFetch, port);
       if (v2.v2) {
         if (v2.authorized) {
           portApiVersions.set(port, 'v2');
-          return { available: true, version: v2.version, apiVersion: 'v2' };
+          const ok = { available: true, version: v2.version, apiVersion: 'v2' };
+          _lastHealthCheck = { port, health: ok, at: Date.now() };
+          if (serverState.available && serverState.port === port) serverState.lastCheckedAt = _lastHealthCheck.at;
+          return ok;
         }
         if (recover && await recoverServerPassword(port)) return checkServerHealth(port, { recover: false });
         logOnce(`auth:${port}`, 'WARN', `checkServerHealth: port ${port} is an opencode 2.x server with an unknown password - skipped`);
@@ -1140,13 +1249,21 @@ let _ensureServerPromise = null;
  */
 // userInitiated: 사이드패널을 열거나 "재연결"을 누른 경우(init-server). 서버 시작이 실패한 직후(startFailure)에는
 // 이 경우에만 서버를 다시 띄워 본다(사용자가 host를 업데이트했을 수 있다). 그 밖의 호출은 쿨다운 동안 건너뛴다.
-async function ensureOpenCodeServer({ userInitiated = false } = {}) {
+async function ensureOpenCodeServer({ userInitiated = false, force = false } = {}) {
   // 하드 재시작 중에는 서버가 잠시 사라진다. 여기서 새 서버를 띄우면 재시작이 띄운 서버와
   // 겹쳐 두 개가 되므로, 재시작이 끝날 때까지 기다렸다가 그 결과를 쓴다.
   if (_hardRestartPromise) {
     debugLog('INFO', 'ensureOpenCodeServer: waiting for hard restart to finish');
     await _hardRestartPromise.catch(() => {});
     return serverState.available ? serverState.port : null;
+  }
+
+  // 이미 살아 있는 서버를 방금 확인한 상태(분리 보기 전환·복귀·탭 전환 직후 등)면
+  // 포트 탐색/헬스체크를 반복하지 않고 기존 연결을 그대로 재사용한다.
+  if (!force && serverState.available && serverState.port &&
+      Date.now() - serverState.lastCheckedAt < SERVER_HEALTH_FRESH_MS) {
+    if (!selectedModel) await syncModelFromServer(serverState.port).catch(() => {});
+    return serverState.port;
   }
 
   if (_ensureServerPromise) {
@@ -1167,19 +1284,37 @@ async function ensureOpenCodeServer({ userInitiated = false } = {}) {
   try {
     let port = null;
 
-    const existingPort = await findAvailablePort();
-    if (existingPort) {
+    // 이미 연결 중이던 서버가 있으면 전체 포트 스캔 전에 그 포트만 1회 가볍게 확인한다.
+    if (!force && serverState.available && serverState.port) {
+      const quick = await checkServerHealth(serverState.port);
+      if (quick.available) {
+        serverState.version = quick.version;
+        serverState.apiVersion = quick.apiVersion || null;
+        serverState.lastCheckedAt = Date.now();
+        port = serverState.port;
+      } else {
+        serverState.available = false;
+        serverState.lastCheckedAt = 0;
+        forgetManagedVerification();
+      }
+    }
+
+    const existingPort = port || await findAvailablePort();
+    if (!port && existingPort) {
       serverState.port = existingPort;
       serverState.available = true;
-      const health = await checkServerHealth(existingPort);
+      const health = (_lastHealthCheck.port === existingPort && Date.now() - _lastHealthCheck.at < 2000 && _lastHealthCheck.health)
+        ? _lastHealthCheck.health
+        : await checkServerHealth(existingPort);
       serverState.version = health.version;
       serverState.apiVersion = health.apiVersion || null;
+      serverState.lastCheckedAt = Date.now();
       debugLog('INFO', `Server: existing server found on port ${existingPort}, version=${health.version}`);
       console.log(`[ensureOpenCodeServer] 기존 OpenCode 서버 발견: 포트 ${existingPort}, version=${health.version}`);
       port = existingPort;
-    } else if (!userInitiated && startFailure && Date.now() - startFailure.at < START_FAILURE_COOLDOWN_MS) {
+    } else if (!port && !userInitiated && startFailure && Date.now() - startFailure.at < START_FAILURE_COOLDOWN_MS) {
       console.log(`[ensureOpenCodeServer] 서버 시작 실패 직후(${startFailure.reason}) - 서버를 다시 띄우지 않음`);
-    } else {
+    } else if (!port) {
       // 확장이 예전에 띄웠지만 비밀번호를 몰라 쓸 수 없는 서버가 남아 있으면 먼저 정리한다(다른 프로그램의 서버는 건드리지 않는다).
       for (const stalePort of lastScanAuthFailedPorts) {
         if ((await checkManagedServer(stalePort)) === 'managed') await stopServerOnPort(stalePort, 'stale-auth-unknown');
@@ -1197,9 +1332,12 @@ async function ensureOpenCodeServer({ userInitiated = false } = {}) {
           await rememberManagedServer(port);
           serverState.port = port;
           serverState.available = true;
-          const health = await checkServerHealth(port);
+          const health = (_lastHealthCheck.port === port && Date.now() - _lastHealthCheck.at < 2000 && _lastHealthCheck.health)
+            ? _lastHealthCheck.health
+            : await checkServerHealth(port);
           serverState.version = health.version;
           serverState.apiVersion = health.apiVersion || null;
+          serverState.lastCheckedAt = Date.now();
           console.log(`[ensureOpenCodeServer] OpenCode 서버 시작 완료: 포트 ${port}, version=${health.version}`);
         }
       }
@@ -1255,6 +1393,7 @@ async function periodicServerCheck() {
     console.log(`[periodicServerCheck] 서버 포트 변경 감지! ${serverState.port} → ${port}`);
     serverState.port = port;
     serverState.available = !!port;
+    serverState.lastCheckedAt = port ? Date.now() : 0;
     console.log(`[periodicServerCheck] 상태 업데이트 완료 - port=${port}, available=${serverState.available}`);
 
     // Fix 1: 서버가 다운됐으면 즉시 자동 재시작 시도
@@ -1320,6 +1459,7 @@ async function resyncAfterRestart(port) {
   serverState.available = health.available;
   serverState.version = health.version;
   serverState.apiVersion = health.apiVersion || null;
+  serverState.lastCheckedAt = health.available ? Date.now() : 0;
   if (!health.available) return health;
 
   await syncModelFromServer(port).catch(() => {});
@@ -1414,6 +1554,7 @@ async function runHardRestart(requestedRuntime) {
       : await getPreferredRuntime();
     const interrupted = abortAllEventSources('restart-server');
     serverState.available = false;
+    serverState.lastCheckedAt = 0;
 
     debugLog('INFO', `restart-server: requesting native host restart - port=${oldPort}, isWSLHint=${serverIsWSL === true}, preferredRuntime=${preferredRuntime}, interruptedSSE=${interrupted.length}`);
 
@@ -3904,7 +4045,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const senderViewTabId = typeof sender?.tab?.id === 'number' ? sender.tab.id : null;
       switch (message.action) {
         case 'init-server':
-          const port = await ensureOpenCodeServer({ userInitiated: true });
+          const port = await ensureOpenCodeServer({ userInitiated: true, force: Boolean(message.force) });
           if (port && !selectedModel) {
             await syncModelFromServer(port);
             if (!selectedModel) {
@@ -4393,7 +4534,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           debugLog('INFO', `get-tab-session: reason=${reason}, tabId=${tabId}, existingId=${existingId || 'none'}, hasInSessions=${hasInSessions}`);
           if (existingId && hasInSessions) {
             const draft = await consumeViewDraft(existingId);
-            sendResponse({ success: true, sessionId: existingId, isNew: false, ...(draft && { draft }) });
+            const { gitSnapshot, mermaidCache } = consumeViewHandoff(existingId);
+            sendResponse({
+              success: true,
+              sessionId: existingId,
+              isNew: false,
+              ...(draft && { draft }),
+              ...(gitSnapshot && { gitSnapshot }),
+              ...(mermaidCache && { mermaidCache })
+            });
           } else {
             debugLog('WARN', `get-tab-session: recreating - reason=${reason}, tabId=${tabId}, discardedSessionId=${existingId || 'none'}, cause=${!existingId ? 'no tabSessions entry' : 'not in sessions map, server confirmed gone'}`);
             const newId = await createSession(message.title || 'New Chat');
@@ -4713,7 +4862,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({
             available: serverState.available,
             port: serverState.port,
-            version: serverState.version
+            version: serverState.version,
+            apiVersion: serverState.available ? (serverState.apiVersion || null) : null,
+            runtime: serverState.available ? (serverState.runtime || null) : null,
+            restarting: Boolean(_hardRestartPromise)
           });
           break;
 
@@ -5035,8 +5187,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               cleanupClosedDetachedView(existing.viewTabId, 'stale-detach');
             }
 
-            // 2) 초안 저장 (생성 실패 시 삭제)
+            // 2) 초안·화면 핸드오프(Git 데이터·Mermaid SVG 캐시) 저장 (생성 실패 시 삭제)
             const savedDraft = await saveViewDraft(sessionId, message.draft);
+            const savedHandoff = saveViewHandoff(sessionId, {
+              gitSnapshot: message.gitSnapshot,
+              mermaidCache: message.mermaidCache
+            });
 
             // 3) 새 탭 또는 팝업 창 생성 (실패 시 패널/이전 화면 유지)
             const url = buildDetachedViewUrl(targetMode, {
@@ -5044,11 +5200,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               sessionId
             });
             let newViewTabId = null;
+            let newWindowId = null;
             try {
               if (targetMode === 'popup') {
                 const otherPopups = countPopups(detachedViews) - (senderView?.kind === 'popup' ? 1 : 0);
                 const win = await createPopupWindowWithBounds(url, Math.max(0, otherPopups));
                 newViewTabId = win?.tabs?.[0]?.id ?? null;
+                newWindowId = win?.id ?? win?.tabs?.[0]?.windowId ?? null;
               } else {
                 const createOpts = { url, active: true };
                 if (!sourceClosed && sourceTabId != null) {
@@ -5061,10 +5219,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 }
                 const createdTab = await chrome.tabs.create(createOpts);
                 newViewTabId = createdTab?.id ?? null;
+                newWindowId = createdTab?.windowId ?? null;
               }
               if (typeof newViewTabId !== 'number') throw new Error('분리 화면 생성에 실패했습니다.');
             } catch (e) {
               if (savedDraft) await deleteViewDraft(sessionId);
+              if (savedHandoff) deleteViewHandoff(sessionId);
               return { success: false, error: e?.message || '분리 화면 생성에 실패했습니다.' };
             }
 
@@ -5084,17 +5244,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               upsertView(detachedViews, entry);
             }
 
+            // 원본 사이드패널 비활성화·이전 분리 탭 제거를 먼저 끝낸 뒤 팝업 창을 앞으로 올린다.
+            // (패널/탭이 닫히면서 원본 브라우저 창이 OS 포커스를 되찾아 새 팝업을 덮는 현상 방지)
             if (!sourceClosed && sourceTabId != null) {
               tabSessions.set(sourceTabId, sessionId);
               activeTabs.delete(sourceTabId);
               tabLastShownInfo.set(sourceTabId, { title: sourceTitle, url: sourceUrl });
               applyDetachedBadge(sourceTabId);
-              chrome.sidePanel?.setOptions({ tabId: sourceTabId, enabled: false }).catch(() => {});
+              await chrome.sidePanel?.setOptions({ tabId: sourceTabId, enabled: false }).catch(() => {});
             }
             persistState();
 
             if (isSwitch && senderViewTabId !== newViewTabId) {
-              chrome.tabs.remove(senderViewTabId).catch(() => {});
+              await chrome.tabs.remove(senderViewTabId).catch(() => {});
+            }
+            if (targetMode === 'popup') {
+              pendingPopupFocus.add(newViewTabId);
+              if (typeof newWindowId === 'number' && chrome.windows?.update) {
+                await chrome.windows.update(newWindowId, { focused: true }).catch(() => {});
+              }
             }
             debugLog('INFO', `detach-view: mode=${targetMode}, switch=${isSwitch}, sourceTabId=${sourceTabId ?? 'none'}, viewTabId=${newViewTabId}, sessionId=${sessionId}`);
             return { success: true, focusedExisting: false, viewTabId: newViewTabId };
@@ -5135,12 +5303,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 persistState();
               }
               const draft = await consumeViewDraft(selfExisting.sessionId);
+              const { gitSnapshot, mermaidCache } = consumeViewHandoff(selfExisting.sessionId);
+              // 방금 생성한 팝업이면 문서 로드 시점에 한 번 더 앞으로 올린다(원본 사이드패널 window.close() 이후 포커스 복원 보강).
+              if (pendingPopupFocus.delete(viewTabId)) {
+                let winId = typeof sender?.tab?.windowId === 'number' ? sender.tab.windowId : null;
+                if (winId == null) {
+                  try { winId = (await chrome.tabs.get(viewTabId))?.windowId ?? null; } catch {}
+                }
+                if (typeof winId === 'number' && chrome.windows?.update) {
+                  await chrome.windows.update(winId, { focused: true }).catch(() => {});
+                }
+              }
               return {
                 success: true,
                 viewTabId,
                 entry: { ...selfExisting },
                 bootId: currentBootId,
-                ...(draft && { draft })
+                ...(draft && { draft }),
+                ...(gitSnapshot && { gitSnapshot }),
+                ...(mermaidCache && { mermaidCache })
               };
             }
 
@@ -5195,12 +5376,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             persistState();
 
             const draft = await consumeViewDraft(entry?.sessionId);
+            const { gitSnapshot, mermaidCache } = consumeViewHandoff(entry?.sessionId);
             return {
               success: true,
               viewTabId,
               entry: { ...entry },
               bootId: currentBootId,
-              ...(draft && { draft })
+              ...(draft && { draft }),
+              ...(gitSnapshot && { gitSnapshot }),
+              ...(mermaidCache && { mermaidCache })
             };
           });
           sendResponse(result);
@@ -5287,13 +5471,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
             const targetTabId = entry.sourceTabId;
             const prevActive = activeTabs.has(targetTabId);
-            const snapshot = { entry: { ...entry }, prevActive, draftSessionId: null };
+            const snapshot = { entry: { ...entry }, prevActive, draftSessionId: null, snapshotSessionId: null };
 
             removeView(detachedViews, viewTabId);
             if (entry.sessionId) {
               tabSessions.set(targetTabId, entry.sessionId);
               if (await saveViewDraft(entry.sessionId, message.draft)) {
                 snapshot.draftSessionId = entry.sessionId;
+              }
+              if (saveViewHandoff(entry.sessionId, { gitSnapshot: message.gitSnapshot, mermaidCache: message.mermaidCache })) {
+                snapshot.snapshotSessionId = entry.sessionId;
               }
             }
             activeTabs.add(targetTabId);
@@ -5314,6 +5501,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             redockSnapshots.delete(viewTabId);
             upsertView(detachedViews, snap.entry);
             if (snap.draftSessionId) await deleteViewDraft(snap.draftSessionId);
+            if (snap.snapshotSessionId) deleteViewHandoff(snap.snapshotSessionId);
             if (!snap.entry.sourceClosed && typeof snap.entry.sourceTabId === 'number') {
               if (!snap.prevActive) activeTabs.delete(snap.entry.sourceTabId);
               applyDetachedBadge(snap.entry.sourceTabId);

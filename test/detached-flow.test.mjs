@@ -300,3 +300,261 @@ test('세션 충돌·페이지 정보 격리·탭 이벤트(원본 닫힘/이동
   bg.updateTab(detA.viewTabId, { url: 'https://google.com' }, { id: detA.viewTabId, url: 'https://google.com' });
   await waitFor(() => !bg.internals.detachedViews.views.has(detA.viewTabId), 1000, 'navigated view cleaned up');
 });
+
+test('팝업 분리 포커스: focused:true로 만들고 패널 닫힘·등록 직후 팝업을 앞으로 올리며, F5 재등록에는 포커스를 재요청하지 않는다', async (t) => {
+  const server = await startMockOpencode();
+  const bg = await loadBackground({
+    port: server.port,
+    local: { selectedModel: { providerID: 'mock', modelID: 'model' } },
+    tabsMap: { 10: { id: 10, windowId: 1, index: 0, title: 'Doc', url: 'https://doc.test', active: true } }
+  });
+  t.after(async () => { bg.cleanup(); await server.close(); });
+
+  const s = await bg.send({ action: 'get-tab-session', tabId: 10, title: 'Doc' });
+  bg.focusCalls.length = 0;
+
+  const det = await bg.send({
+    action: 'detach-view',
+    targetMode: 'popup',
+    sourceTabId: 10,
+    sessionId: s.sessionId,
+    sourceTitle: 'Doc',
+    sourceUrl: 'https://doc.test'
+  });
+  assert.equal(det.success, true);
+
+  const viewTab = bg.tabsStore.get(det.viewTabId);
+  assert.ok(viewTab, '팝업 탭이 생성되어야 한다');
+  const win = bg.windowsStore.get(viewTab.windowId);
+  assert.equal(win.focused, true, 'windows.create에 focused: true가 전달되어야 한다');
+  assert.ok(
+    bg.focusCalls.some((c) => c.kind === 'window' && c.id === viewTab.windowId && c.props.focused === true),
+    '원본 패널 비활성화 뒤 팝업 창을 앞으로 올린다'
+  );
+
+  // 문서 로드 후 첫 register-detached-view에서 한 번 더 포커스 보강
+  bg.focusCalls.length = 0;
+  const boot = bg.sessionStorage.bootId;
+  const reg1 = await bg.send(
+    { action: 'register-detached-view', mode: 'popup', sourceTabId: 10, sessionId: s.sessionId, boot },
+    { tab: { id: det.viewTabId, windowId: viewTab.windowId } }
+  );
+  assert.equal(reg1.success, true);
+  assert.equal(
+    bg.focusCalls.filter((c) => c.kind === 'window' && c.id === viewTab.windowId && c.props.focused === true).length,
+    1,
+    '첫 등록 시점에 팝업 창을 한 번 더 앞으로 올린다'
+  );
+
+  // 이후 F5 재등록에는 불필요한 포커스 호출을 하지 않는다
+  bg.focusCalls.length = 0;
+  const reg2 = await bg.send(
+    { action: 'register-detached-view', mode: 'popup', sourceTabId: 10, sessionId: s.sessionId, boot },
+    { tab: { id: det.viewTabId, windowId: viewTab.windowId } }
+  );
+  assert.equal(reg2.success, true);
+  assert.equal(bg.focusCalls.length, 0, '재등록 시에는 포커스를 다시 빼앗지 않는다');
+});
+
+test('분리/복귀 재연결 방지: 이미 연결된 서버는 get-server-state와 init-server Fast Path로 즉시 재사용하고, force:true일 때만 재확인한다', async (t) => {
+  const server = await startMockOpencode();
+  const bg = await loadBackground({
+    port: server.port,
+    local: { selectedModel: { providerID: 'mock', modelID: 'model' } }
+  });
+  t.after(async () => { bg.cleanup(); await server.close(); });
+
+  const first = await bg.send({ action: 'init-server' });
+  assert.equal(first.success, true);
+  assert.equal(first.port, server.port);
+  // 중복 checkServerHealth 제거: 최초 연결에서도 같은 포트 health 체크를 두 번 연달아 치지 않는다
+  assert.equal(server.state.healthChecks, 1, '최초 연결 시 중복 health 체크가 없어야 한다');
+
+  const st = await bg.send({ action: 'get-server-state' });
+  assert.equal(st.available, true);
+  assert.equal(st.port, server.port);
+  assert.equal(st.apiVersion, 'v1');
+  assert.equal(st.restarting, false);
+
+  // 분리/복귀 직후 새 문서가 init-server를 다시 호출해도 추가 health 체크 없이 즉시 반환
+  const second = await bg.send({ action: 'init-server' });
+  assert.equal(second.success, true);
+  assert.equal(second.port, server.port);
+  assert.equal(server.state.healthChecks, 1, 'Fast Path에서는 health 체크를 다시 하지 않는다');
+
+  // 사용자가 "재연결"을 누른 경우(force: true)에는 실제로 서버 상태를 다시 확인한다
+  const forced = await bg.send({ action: 'init-server', force: true });
+  assert.equal(forced.success, true);
+  assert.equal(server.state.healthChecks, 2, 'force: true일 때는 서버 health를 다시 확인한다');
+});
+
+test('Git 화면 상태 초안 전달: 입력 글과 Git 뷰 상태(커밋·파일 Diff·필터)가 분리/복귀에서 함께 전달되고 잘못된 값은 정제된다', async (t) => {
+  const server = await startMockOpencode();
+  const bg = await loadBackground({
+    port: server.port,
+    local: { selectedModel: { providerID: 'mock', modelID: 'model' } },
+    tabsMap: { 10: { id: 10, windowId: 1, index: 0, title: 'Repo', url: 'https://repo.test', active: true } }
+  });
+  t.after(async () => { bg.cleanup(); await server.close(); });
+
+  const s = await bg.send({ action: 'get-tab-session', tabId: 10, title: 'Repo' });
+  const det = await bg.send({
+    action: 'detach-view',
+    targetMode: 'popup',
+    sourceTabId: 10,
+    sessionId: s.sessionId,
+    draft: {
+      text: '이 커밋 설명해줘',
+      attachments: ['/a.txt'],
+      agentName: 'plan',
+      gitView: {
+        active: true,
+        selectedBranch: 'main',
+        allBranches: false,
+        searchQuery: 'fix',
+        changesCollapsed: true,
+        selectedItem: { type: 'commit', hash: 'a1b2c3d4' },
+        expandedDiffKey: 'commit:a1b2c3d4:src/app.js'
+      }
+    }
+  });
+  assert.equal(det.success, true);
+
+  const boot = bg.sessionStorage.bootId;
+  const reg = await bg.send(
+    { action: 'register-detached-view', mode: 'popup', sourceTabId: 10, sessionId: s.sessionId, boot },
+    { tab: { id: det.viewTabId } }
+  );
+  assert.deepEqual(reg.draft, {
+    text: '이 커밋 설명해줘',
+    attachments: ['/a.txt'],
+    agentName: 'plan',
+    gitView: {
+      active: true,
+      selectedBranch: 'main',
+      allBranches: false,
+      searchQuery: 'fix',
+      changesCollapsed: true,
+      selectedItem: { type: 'commit', hash: 'a1b2c3d4' },
+      expandedDiffKey: 'commit:a1b2c3d4:src/app.js'
+    }
+  });
+
+  // 입력 글이 비어 있어도 Git 화면만 열려 있으면 redock-commit이 gitView를 보존해 전달하고, 잘못된 커밋 해시는 null로 정제한다
+  const commit = await bg.send({
+    action: 'redock-commit',
+    draft: {
+      text: '',
+      attachments: [],
+      agentName: null,
+      gitView: {
+        active: true,
+        selectedBranch: '',
+        allBranches: true,
+        searchQuery: '',
+        changesCollapsed: false,
+        selectedItem: { type: 'commit', hash: 'not-a-hex-hash!' },
+        expandedDiffKey: null
+      }
+    }
+  }, { tab: { id: det.viewTabId } });
+  assert.equal(commit.success, true);
+
+  const tabSes = await bg.send({ action: 'get-tab-session', tabId: 10, title: 'Repo' });
+  assert.deepEqual(tabSes.draft, {
+    text: '',
+    attachments: [],
+    agentName: null,
+    gitView: {
+      active: true,
+      selectedBranch: '',
+      allBranches: true,
+      searchQuery: '',
+      changesCollapsed: false,
+      selectedItem: null,
+      expandedDiffKey: null
+    }
+  });
+});
+
+test('Git 데이터 스냅샷 핸드오프: 이미 불러온 Git 데이터를 분리·복귀 시 1회 소비로 재사용하고, 실패·롤백 시 정리한다', async (t) => {
+  const server = await startMockOpencode();
+  const bg = await loadBackground({
+    port: server.port,
+    local: { selectedModel: { providerID: 'mock', modelID: 'model' } },
+    tabsMap: { 10: { id: 10, windowId: 1, index: 0, title: 'Repo', url: 'https://repo.test', active: true } }
+  });
+  t.after(async () => { bg.cleanup(); await server.close(); });
+
+  const s = await bg.send({ action: 'get-tab-session', tabId: 10, title: 'Repo' });
+  const sampleSnapshot = {
+    active: true,
+    isGit: true,
+    directory: '/repo',
+    root: '/repo',
+    branch: 'main',
+    commits: [{ hash: 'a1b2c3d4', subject: 'init', parents: [] }],
+    statusData: { staged: [], unstaged: [], untracked: [] },
+    diffCache: [['commit:a1b2c3d4:a.js', { diff: '+hello' }]]
+  };
+
+  // 1) detach-view → register-detached-view 에서 1회 소비
+  const det = await bg.send({
+    action: 'detach-view',
+    targetMode: 'popup',
+    sourceTabId: 10,
+    sessionId: s.sessionId,
+    gitSnapshot: sampleSnapshot
+  });
+  assert.equal(det.success, true);
+
+  const boot = bg.sessionStorage.bootId;
+  const reg1 = await bg.send(
+    { action: 'register-detached-view', mode: 'popup', sourceTabId: 10, sessionId: s.sessionId, boot },
+    { tab: { id: det.viewTabId } }
+  );
+  assert.deepEqual(reg1.gitSnapshot, sampleSnapshot, '이미 로드된 Git 스냅샷이 그대로 전달된다');
+
+  const reg2 = await bg.send(
+    { action: 'register-detached-view', mode: 'popup', sourceTabId: 10, sessionId: s.sessionId, boot },
+    { tab: { id: det.viewTabId } }
+  );
+  assert.equal(reg2.gitSnapshot, undefined, '스냅샷은 1회만 소비된다');
+
+  // 2) redock-commit → redock-rollback 시 스냅샷 삭제
+  await bg.send({ action: 'redock-commit', gitSnapshot: sampleSnapshot }, { tab: { id: det.viewTabId } });
+  await bg.send({ action: 'redock-rollback' }, { tab: { id: det.viewTabId } });
+  await bg.send({ action: 'redock-commit' }, { tab: { id: det.viewTabId } });
+  const afterRollback = await bg.send({ action: 'get-tab-session', tabId: 10, title: 'Repo' });
+  assert.equal(afterRollback.gitSnapshot, undefined, '롤백된 스냅샷은 남아 있지 않다');
+
+  // 3) 다시 분리 후 정상 복귀 시 get-tab-session으로 전달 (mermaidCache도 함께 검증)
+  const sampleMermaid = [
+    ['default\0flowchart TD\nA-->B', { svg: '<svg viewBox="0 0 100 100"><g/></svg>', theme: 'default' }],
+    ['bad\0entry', { svg: 'not-an-svg', theme: 'default' }]
+  ];
+  const expectedMermaid = [
+    ['default\0flowchart TD\nA-->B', { svg: '<svg viewBox="0 0 100 100"><g/></svg>', theme: 'default' }]
+  ];
+  const det2 = await bg.send({
+    action: 'detach-view',
+    targetMode: 'tab',
+    sourceTabId: 10,
+    sessionId: s.sessionId,
+    mermaidCache: sampleMermaid
+  });
+  const regMermaid = await bg.send(
+    { action: 'register-detached-view', mode: 'tab', sourceTabId: 10, sessionId: s.sessionId, boot },
+    { tab: { id: det2.viewTabId } }
+  );
+  assert.deepEqual(regMermaid.mermaidCache, expectedMermaid, '유효한 Mermaid SVG 캐시만 1회 소비로 전달된다');
+
+  await bg.send({
+    action: 'redock-commit',
+    gitSnapshot: sampleSnapshot,
+    mermaidCache: sampleMermaid
+  }, { tab: { id: det2.viewTabId } });
+  const redocked = await bg.send({ action: 'get-tab-session', tabId: 10, title: 'Repo' });
+  assert.deepEqual(redocked.gitSnapshot, sampleSnapshot, '복귀 시에도 Git 스냅샷을 재사용한다');
+  assert.deepEqual(redocked.mermaidCache, expectedMermaid, '복귀 시에도 Mermaid SVG 캐시를 재사용한다');
+});
