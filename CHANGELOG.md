@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.35.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.34.1...v2.35.0) (2027-01-01)
+
+
+### Features
+
+* Git 버튼 상시 노출·비-Git 폴더 안내·작업 폴더 브랜치 칩·/git 명령 추가 ([334ab08](https://github.com/fantaXII/opencode_chrome_ext/commit/334ab0858c3888de8a58981f2db2139b3bcde52b))
+
 ## [2.34.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.34.0...v2.34.1) (2027-01-01)
 
 
