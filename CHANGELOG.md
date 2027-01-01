@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.34.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.33.0...v2.34.0) (2027-01-01)
+
+
+### Features
+
+* Git 작업 폴더 히스토리·변경사항·Diff 뷰어 및 Chat 전환 기능 추가 ([33a4962](https://github.com/fantaXII/opencode_chrome_ext/commit/33a49626db23a0bdc6e9c2009a69344cad13cd09))
+
 # [2.33.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.32.1...v2.33.0) (2027-01-01)
 
 
