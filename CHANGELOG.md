@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.34.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.34.0...v2.34.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* Git 화면 리뷰 요청 버튼 라벨을 'AI 리뷰 요청'으로 명확화 ([3c1ad5f](https://github.com/fantaXII/opencode_chrome_ext/commit/3c1ad5fe0ac26770ff6ec0d9aa28695a71ba0060))
+* 분리 보기 팝업 포커스·빠른 연결 승계 및 Git/Mermaid 화면 상태 유지 개선 ([7e061a3](https://github.com/fantaXII/opencode_chrome_ext/commit/7e061a3d23ca966e9b9b5b542029d83ec5c558fc))
+
 # [2.34.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.33.0...v2.34.0) (2027-01-01)
 
 
