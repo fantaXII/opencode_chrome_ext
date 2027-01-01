@@ -167,6 +167,11 @@ dispose는 열려 있는 SSE 스트림을 끊고 `server.instance.disposed` 이�
 
 ## Key Constraints
 
+- **Chrome Web Store 심사 사전 검토 (설계 시 필수)**: 기능을 추가하거나 수정할 때는 설계 단계에서 Chrome Web Store 심사 정책(MV3)에 문제가 될 소지가 없는지 먼저 고민한다. 특히 아래 항목에 해당하거나 조금이라도 걱정되는 부분이 있으면 **구현 전에 사용자에게 먼저 물어보고 방향을 확인**한다.
+  - **권한 확대**: `permissions`·`host_permissions`·`optional_host_permissions` 추가/변경, 상시 콘텐츠 스크립트 도입 등 최소 권한 원칙에 어긋날 수 있는 변경
+  - **원격 코드·보안(CSP)**: 외부 스크립트/리소스 로드, `eval`/`new Function`/인라인 스크립트, CSP 완화, 모델 응답·웹페이지 등 신뢰할 수 없는 입력의 DOM 렌더링
+  - **데이터 수집·전송 및 개인정보**: 페이지 본문·URL·인증 정보 등의 수집·전송 범위 변경, 사용자 명시적 동작/동의 없는 읽기·전송 (`PRIVACY.md` 및 스토어 개인정보 공시와의 일치 여부 포함)
+  - **단일 목적·투명성**: 확장의 단일 목적에서 벗어나는 동작, 사용자 인지 없는 백그라운드 요청·페이지 변조, 심사자가 의도를 파악하기 어려운 코드 구조
 - **빌드 파이프라인 없음**: Webpack/Vite 미사용. `scripts/build.js`는 단순 파일 복사 + zip. 소스 파일을 직접 수정하면 빌드에 반영됨.
 - **테스트**: 프레임워크 없이 Node 내장 러너만 사용(`yarn test`). `lib/sw-resilience.mjs`(SW 종료 대응) 단위 테스트와, `test/subagent-progress.test.mjs`, `test/quick-actions.test.mjs`(빠른 실행 버튼 목록), `test/mermaid.test.mjs`(펜스·도구 결과 추출·SVG 소독), `test/viz-parse.test.mjs`(슬라이드 분리·보정·접기), `test/jira-graph.test.mjs`(JIRA 관계도 순수 함수·보관·복원, 탭 안 조회 함수를 vm에서 가짜 fetch로 실행), `test/page-read.test.mjs`(본문 읽기·머리말 왕복, 하네스의 `tabsQuery`/`scripting` 스텁 사용), `test/opencode-api.test.mjs`(요청 계층·host 비밀번호 함수), `test/server-auth.test.mjs`(비밀번호 전달·복구·다른 서버 건너뛰기·API 버전 판별, mock의 `password` 옵션), `test/opencode-v2.test.mjs`·`test/v2-flow.test.mjs`(v2 어댑터·대화 흐름, 하네스의 `session` 옵션으로 SW 재시작 복구 재현), `test/v2-auth-unknown.test.mjs`(구버전 host가 띄운 2.x), `test/stream-stall.test.mjs`(실제 `background.js`를 `test/helpers/background-harness.mjs`로 chrome 스텁과 함께 불러와 `test/helpers/mock-opencode.mjs` 가짜 서버로 retry/전송 지연/중단을 재현)가 있다. 하네스는 `DEFAULT_PORT`·`MAX_PORT_CHECK`와 `const NAME = 값;` 형태 상수(`RESPONSE_TIMEOUT_UNIT_MS`·`STREAM_QUIET_CHECK_MS`·`QUEUE_IDLE_GRACE_MS` 등)만 소스 치환하므로 이 선언 형태를 바꾸면 하네스도 같이 고친다. health 확인 제한(`controller.abort(), 1500`·`probeV2(ocFetch, port)`)도 하네스가 20초로 치환하고 `waitFor` 상한은 최소 20초다(테스트 파일이 병렬로 돌아 부하 중에는 몇 초씩 밀린다). 새 테스트는 고정 대기 대신 조건을 기다리고, 응답 중인 세션은 `statusMap`을 busy로 둔다(비우면 idle이라 조용한 구간 확인이 먼저 완료 처리한다).
 - **SW 종료 대응**: 응답 대기 중 MV3 SW가 30초 idle로 죽으면 SSE·타임아웃이 사라져 UI가 멈춘다. `subscribeToEvents`가 keepalive(20초 ping)와 `storage.session.pendingPrompts` 기록을 걸고, SW 재시작 시 `recoverInterruptedPrompts`가 `/session/status` 폴링 → REST 내용으로 `message-complete`를 보낸다.
