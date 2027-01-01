@@ -24,6 +24,10 @@
         </div>
       </div>
       <div class="header-right">
+        <div class="mcp-wrapper" id="view-mode-wrapper">
+          <button id="view-mode-btn" class="mcp-btn icon-only" title="크게 보기" aria-label="크게 보기" aria-haspopup="true" aria-expanded="false" data-i18n-title data-i18n-aria-label disabled><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
+          <div id="view-mode-dropdown" class="mcp-dropdown view-mode-dropdown hidden" role="menu"></div>
+        </div>
         <div class="mcp-wrapper">
           <button id="mcp-btn" class="mcp-btn" title="MCP 서버 관리" data-i18n-title>
             <span id="mcp-count-text">MCP</span>
@@ -49,6 +53,8 @@
           <span class="page-bar-url" id="page-bar-url"></span>
         </div>
         <span class="page-bar-new hidden" id="page-bar-new" data-i18n>새 페이지</span>
+        <span class="page-bar-context-status hidden" id="page-bar-context-status"></span>
+        <button type="button" id="source-tab-btn" class="page-bar-action hidden"></button>
         <button type="button" id="page-bar-toggle" class="page-bar-toggle hidden" aria-expanded="false" aria-controls="page-bar-panel"></button>
       </div>
       <div id="page-bar-panel" class="page-bar-panel hidden">

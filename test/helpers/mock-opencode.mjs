@@ -27,6 +27,8 @@ export async function startMockOpencode({ password = null } = {}) {
     catalogRequests: [], // /command·/agent 요청의 [path, x-opencode-directory]
     sessionList: [],     // GET /session 응답
     sessionListQueries: [], // GET /session 요청의 query string
+    missingSessions: new Set(), // GET /session/{id}에 404를 돌려줄 sessionID 목록
+    sessionErrorStatus: {},     // GET /session/{id}에 특정 오류 상태(예: 500)를 돌려줄 맵
     unauthorized: [],    // password가 있을 때 인증 없이(또는 틀리게) 들어온 요청 경로
     // (req, res, sessionId) => void. 기본은 즉시 204
     onPrompt: (req, res) => { res.writeHead(204); res.end(); }
@@ -101,6 +103,8 @@ export async function startMockOpencode({ password = null } = {}) {
     }
     if ((m = p.match(/^\/session\/([^/]+)$/))) {
       if (req.method === 'DELETE') { state.deleted.push(m[1]); return json(res, 200, true); }
+      if (state.sessionErrorStatus[m[1]]) return json(res, state.sessionErrorStatus[m[1]], { error: 'server error' });
+      if (state.missingSessions.has(m[1])) return json(res, 404, { error: 'not found' });
       return json(res, 200, { id: m[1], directory: state.sessionDirs[m[1]] || '/mock' });
     }
     json(res, 404, {});

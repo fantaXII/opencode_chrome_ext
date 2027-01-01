@@ -3532,3 +3532,162 @@ button, select, input, textarea {
   cursor: pointer;
 }
 .jira-notice-btn:hover { border-color: var(--accent); }
+
+/* ============================================
+   분리 보기 (새 탭 / 별도 팝업 창)
+   ============================================ */
+.view-mode-dropdown {
+  min-width: 224px;
+  padding: 6px;
+}
+.view-mode-item {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+.view-mode-item:hover {
+  background: var(--bg-tertiary);
+}
+.view-mode-item-icon {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-text);
+}
+.view-mode-item-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.view-mode-item-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.view-mode-item-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+/* 상단 고정 출처 바 (분리 모드에서는 대화가 시작되어도 URL과 출처 액션을 상시 표시) */
+.page-bar.detached-source-bar {
+  margin: 0 12px 6px;
+  padding: 6px 8px 6px 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-s);
+}
+.page-bar.detached-source-bar .page-bar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-text);
+}
+.page-bar.detached-source-bar .page-bar-text {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+}
+.page-bar.detached-source-bar .page-bar-title {
+  flex: 0 1 auto;
+  max-width: 55%;
+}
+.page-bar.detached-source-bar .page-bar-url:not(:empty) {
+  display: inline;
+  flex: 1 1 80px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  opacity: 0.9;
+}
+.page-bar.detached-source-bar.source-closed {
+  background: var(--bg-pill);
+  border-style: dashed;
+}
+.page-bar.detached-source-bar.source-closed .page-bar-icon {
+  color: var(--text-secondary);
+}
+.page-bar-context-status {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.page-bar-context-status.full {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.page-bar-context-status.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.page-bar-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+}
+.page-bar-action:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+/* 넓은 화면(새 탭 / 팝업 창) 반응형 중앙 정렬 + 다이어그램/코드 확장 */
+@media (min-width: 720px) {
+  body[data-view-mode="tab"] .messages-container,
+  body[data-view-mode="popup"] .messages-container {
+    align-items: center;
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+  body[data-view-mode="tab"] .messages-container > *,
+  body[data-view-mode="popup"] .messages-container > * {
+    width: 100%;
+    max-width: 860px;
+  }
+  body[data-view-mode="tab"] .messages-container > .message.user-message,
+  body[data-view-mode="popup"] .messages-container > .message.user-message {
+    max-width: 860px;
+  }
+  body[data-view-mode="tab"] .messages-container > .message.bot-message:has(.mermaid-widget, .jira-card, pre, table),
+  body[data-view-mode="popup"] .messages-container > .message.bot-message:has(.mermaid-widget, .jira-card, pre, table),
+  body[data-view-mode="tab"] .messages-container > .jira-card,
+  body[data-view-mode="popup"] .messages-container > .jira-card {
+    max-width: min(1120px, 96%);
+  }
+  body[data-view-mode="tab"] .input-area,
+  body[data-view-mode="popup"] .input-area {
+    width: 100%;
+    max-width: 908px;
+    margin: 0 auto;
+  }
+}

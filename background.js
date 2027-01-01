@@ -19,6 +19,25 @@ import { createV2EventAdapter, v2ActiveToStatusMap, flattenV2History, v2Fallback
 import { extractMermaidFromTool } from './lib/mermaid-extract.mjs';
 import { parseIssueKeyFromUrl, isIssueKey, buildJiraGraph, hasRelations, JIRA_MAX_ISSUES } from './lib/jira-graph.mjs';
 import { JIRA_CONTEXT_MAX_CHARS, buildJiraContext, validatePageContentOverride } from './lib/jira-context.mjs';
+import {
+  DEFAULT_POPUP_BOUNDS,
+  isExtensionViewUrl,
+  sanitizePopupBounds,
+  createDetachedViewsState,
+  serialize as serializeDetachedViews,
+  deserialize as deserializeDetachedViews,
+  getView,
+  findBySourceTabId,
+  findBySessionId,
+  upsertView,
+  replaceView,
+  removeView,
+  markSourceClosed,
+  rekeyTab,
+  updateViewSession,
+  updateSourceMeta,
+  countPopups
+} from './lib/detached-views.mjs';
 
 // 응답 대기 중 SW가 30초 idle로 종료되면 SSE 스트림·타임아웃이 함께 사라져 UI가 멈춘다.
 // → 대기 중에는 주기적으로 확장 API를 호출해 종료를 막고, 그래도 죽으면 재시작 시 복구한다.
@@ -169,29 +188,265 @@ async function jiraGraphsOf(sessionId) {
   return jiraGraphs.filter((g) => g.sessionId === sessionId);
 }
 
-// SW 재시작 시 탭/세션 상태를 storage.session에서 복원
+// 분리 보기(새 탭 / 팝업 창) 상태, 초안 이동, 브라우저 세션 식별자(bootId)
+const DETACHED_VIEWS_KEY = 'detachedViews';
+const BOOT_ID_KEY = 'bootId';
+const VIEW_DRAFTS_KEY = 'viewDrafts';
+const POPUP_BOUNDS_KEY = 'popupBounds';
+const DETACHED_BADGE_TEXT = '↗';
+const DETACHED_BADGE_COLOR = '#6D5DF6';
+const POPUP_CASCADE_OFFSET_PX = 28;
+let detachedViews = createDetachedViewsState();
+let currentBootId = '';
+let stateReady = false;
+let persistPending = false;
+let popupBoundsTimer = null;
+let uiLang = 'ko';
+const redockSnapshots = new Map(); // viewTabId -> { entry, prevActive, draftSessionId }
+
+// detach-view / register-detached-view / redock-commit / redock-rollback 동시 요청 직렬화 큐
+let viewOps = Promise.resolve();
+function enqueueViewOp(fn) {
+  const next = viewOps.then(fn, fn);
+  viewOps = next.then(() => {}, () => {});
+  return next;
+}
+
+function panelOptions(tabId) {
+  return {
+    tabId,
+    path: `sidepanel/sidepanel.html?panelTab=${tabId}`,
+    enabled: true
+  };
+}
+
+function generateBootId() {
+  try {
+    if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID().slice(0, 12);
+  } catch {}
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function badgeTitleForLang() {
+  return uiLang === 'en' ? 'Switch to open OpenCode view' : '열려 있는 OpenCode 창으로 이동';
+}
+
+// SW 재시작 시 탭/세션·분리 뷰 상태를 storage.session에서 복원한다.
+// 복원이 끝나기 전(stateReady === false)에 persistState()가 빈 메모리로 storage.session을 덮어쓰는 wipeout을 막는다.
 function persistState() {
+  if (!stateReady) {
+    persistPending = true;
+    return;
+  }
   chrome.storage.session.set({
     tabSessions: [...tabSessions],
     activeTabs: [...activeTabs],
     tabLastShownInfo: [...tabLastShownInfo],
-    currentActiveTabId
+    currentActiveTabId,
+    [DETACHED_VIEWS_KEY]: serializeDetachedViews(detachedViews),
+    [BOOT_ID_KEY]: currentBootId
   }).catch(() => {});
 }
 
-chrome.storage.session.get(['tabSessions', 'activeTabs', 'tabLastShownInfo', 'currentActiveTabId']).then((data) => {
-  if (data.tabSessions) tabSessions = new Map(data.tabSessions);
-  if (data.activeTabs) activeTabs = new Set(data.activeTabs);
-  if (data.tabLastShownInfo) tabLastShownInfo = new Map(data.tabLastShownInfo);
-  if (data.currentActiveTabId) currentActiveTabId = data.currentActiveTabId;
+chrome.storage.local.get('lang').then((v) => {
+  uiLang = v?.lang === 'en' ? 'en' : 'ko';
+}).catch(() => {});
+
+const stateLoaded = chrome.storage.session.get([
+  'tabSessions',
+  'activeTabs',
+  'tabLastShownInfo',
+  'currentActiveTabId',
+  DETACHED_VIEWS_KEY,
+  BOOT_ID_KEY
+]).then((data) => {
+  if (data?.tabSessions) tabSessions = new Map(data.tabSessions);
+  if (data?.activeTabs) activeTabs = new Set(data.activeTabs);
+  if (data?.tabLastShownInfo) tabLastShownInfo = new Map(data.tabLastShownInfo);
+  if (data?.currentActiveTabId) currentActiveTabId = data.currentActiveTabId;
+  if (data?.[DETACHED_VIEWS_KEY]) detachedViews = deserializeDetachedViews(data[DETACHED_VIEWS_KEY]);
+  if (typeof data?.[BOOT_ID_KEY] === 'string' && data[BOOT_ID_KEY]) {
+    currentBootId = data[BOOT_ID_KEY];
+  } else {
+    currentBootId = generateBootId();
+    persistPending = true;
+  }
+  stateReady = true;
+  if (persistPending) {
+    persistPending = false;
+    persistState();
+  }
 
   // Fix 2: 활성 세션이 있으면 SW 재시작 후 서버를 즉시 초기화 (30초 idle timeout으로 SW가 재시작된 경우 빠른 복구)
-  if (tabSessions.size > 0) {
-    debugLog('INFO', `Service Worker restarted with ${tabSessions.size} active session(s), proactively ensuring server...`);
+  if (tabSessions.size > 0 || detachedViews.views.size > 0) {
+    debugLog('INFO', `Service Worker restarted with ${tabSessions.size} active session(s), ${detachedViews.views.size} detached view(s), proactively ensuring server...`);
     ensureOpenCodeServer().catch(() => {});
   }
   recoverInterruptedPrompts().catch(() => {});
-}).catch(() => {});
+}).catch(() => {
+  // 저장소 읽기에 실패해도 반드시 완료하고 stateReady=true로 열어 메시지가 멈추지 않게 한다.
+  if (!currentBootId) currentBootId = generateBootId();
+  stateReady = true;
+});
+
+function afterStateReady(fn) {
+  if (stateReady) return fn();
+  return stateLoaded.then(fn);
+}
+
+function applyDetachedBadge(tabId) {
+  if (typeof tabId !== 'number' || !chrome.action) return;
+  try {
+    chrome.action.setBadgeText?.({ tabId, text: DETACHED_BADGE_TEXT })?.catch?.(() => {});
+    chrome.action.setBadgeBackgroundColor?.({ tabId, color: DETACHED_BADGE_COLOR })?.catch?.(() => {});
+    chrome.action.setTitle?.({ tabId, title: badgeTitleForLang() })?.catch?.(() => {});
+  } catch {}
+}
+
+function clearDetachedBadge(tabId) {
+  if (typeof tabId !== 'number' || !chrome.action) return;
+  try {
+    chrome.action.setBadgeText?.({ tabId, text: '' })?.catch?.(() => {});
+    chrome.action.setTitle?.({ tabId, title: '' })?.catch?.(() => {});
+  } catch {}
+}
+
+function refreshAllDetachedBadgeTitles() {
+  for (const v of detachedViews.views.values()) {
+    if (!v.sourceClosed && typeof v.sourceTabId === 'number') {
+      applyDetachedBadge(v.sourceTabId);
+    }
+  }
+}
+
+function sanitizeDraft(draft) {
+  if (!draft || typeof draft !== 'object') return null;
+  const text = typeof draft.text === 'string' ? draft.text : '';
+  const attachments = Array.isArray(draft.attachments) ? draft.attachments.filter((x) => typeof x === 'string') : [];
+  const agentName = typeof draft.agentName === 'string' && draft.agentName ? draft.agentName : null;
+  if (!text && attachments.length === 0 && !agentName) return null;
+  return { text, attachments, agentName };
+}
+
+async function saveViewDraft(sessionId, draft) {
+  const clean = sanitizeDraft(draft);
+  if (!sessionId || !clean) return false;
+  try {
+    const store = (await chrome.storage.session.get(VIEW_DRAFTS_KEY))?.[VIEW_DRAFTS_KEY] || {};
+    store[sessionId] = clean;
+    await chrome.storage.session.set({ [VIEW_DRAFTS_KEY]: store });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function consumeViewDraft(sessionId) {
+  if (!sessionId) return null;
+  try {
+    const store = (await chrome.storage.session.get(VIEW_DRAFTS_KEY))?.[VIEW_DRAFTS_KEY] || {};
+    if (!store[sessionId]) return null;
+    const draft = store[sessionId];
+    delete store[sessionId];
+    await chrome.storage.session.set({ [VIEW_DRAFTS_KEY]: store });
+    return draft;
+  } catch {
+    return null;
+  }
+}
+
+async function deleteViewDraft(sessionId) {
+  if (!sessionId) return;
+  try {
+    const store = (await chrome.storage.session.get(VIEW_DRAFTS_KEY))?.[VIEW_DRAFTS_KEY] || {};
+    if (!(sessionId in store)) return;
+    delete store[sessionId];
+    await chrome.storage.session.set({ [VIEW_DRAFTS_KEY]: store });
+  } catch {}
+}
+
+function buildDetachedViewUrl(mode, { sourceTabId, sessionId }) {
+  const base = chrome.runtime.getURL('sidepanel/sidepanel.html');
+  const params = new URLSearchParams();
+  params.set('mode', mode === 'popup' ? 'popup' : 'tab');
+  if (typeof sourceTabId === 'number') params.set('sourceTabId', String(sourceTabId));
+  if (sessionId) params.set('sessionId', sessionId);
+  if (currentBootId) params.set('boot', currentBootId);
+  return `${base}?${params.toString()}`;
+}
+
+async function focusDetachedView(view) {
+  if (!view || typeof view.viewTabId !== 'number') return false;
+  try {
+    // 창 ID는 저장하지 않고 포커스 시점에 최신 windowId를 조회한다(탭 드래그 대응).
+    const tab = await chrome.tabs.get(view.viewTabId);
+    if (!tab?.id) throw new Error('missing');
+    await chrome.tabs.update(tab.id, { active: true });
+    if (typeof tab.windowId === 'number' && chrome.windows?.update) {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    }
+    return true;
+  } catch {
+    const removed = removeView(detachedViews, view.viewTabId);
+    if (removed && !removed.sourceClosed && typeof removed.sourceTabId === 'number') {
+      clearDetachedBadge(removed.sourceTabId);
+    }
+    persistState();
+    return false;
+  }
+}
+
+async function isViewTabAlive(view) {
+  if (!view || typeof view.viewTabId !== 'number') return false;
+  try {
+    const tab = await chrome.tabs.get(view.viewTabId);
+    return Boolean(tab?.id);
+  } catch {
+    return false;
+  }
+}
+
+function savePopupBoundsDebounced(win) {
+  if (!win || (win.state && win.state !== 'normal')) return;
+  const bounds = sanitizePopupBounds(win);
+  clearTimeout(popupBoundsTimer);
+  popupBoundsTimer = setTimeout(() => {
+    chrome.storage.local.set({ [POPUP_BOUNDS_KEY]: bounds }).catch(() => {});
+  }, 500);
+}
+
+async function createPopupWindowWithBounds(url, existingPopupCount = 0) {
+  let saved = null;
+  try {
+    saved = (await chrome.storage.local.get(POPUP_BOUNDS_KEY))?.[POPUP_BOUNDS_KEY] || null;
+  } catch {}
+  const base = sanitizePopupBounds(saved || DEFAULT_POPUP_BOUNDS);
+  const cascade = Math.max(0, existingPopupCount % 8) * POPUP_CASCADE_OFFSET_PX;
+  const withOffset = { ...base };
+  if (typeof withOffset.left === 'number') withOffset.left += cascade;
+  if (typeof withOffset.top === 'number') withOffset.top += cascade;
+  try {
+    return await chrome.windows.create({ type: 'popup', url, ...withOffset });
+  } catch {
+    // 멀티 모니터 분리 등으로 좌표가 거부되면 크기만으로 1회 재시도한다.
+    return await chrome.windows.create({ type: 'popup', url, width: base.width, height: base.height });
+  }
+}
+
+function cleanupClosedDetachedView(viewTabId, reason = 'detached-view-closed') {
+  const removed = removeView(detachedViews, viewTabId);
+  redockSnapshots.delete(viewTabId);
+  if (!removed) return false;
+  if (!removed.sourceClosed && typeof removed.sourceTabId === 'number') {
+    clearDetachedBadge(removed.sourceTabId);
+    // 원본 탭이 살아 있으면 tabSessions는 유지(아이콘 클릭으로 이어가기 가능, 응답 계속).
+  } else if (removed.sourceClosed && removed.sessionId) {
+    // 원본도 닫혔으면 SSE 구독 정리(응답 중이면 서버 중단, 대화 기록은 남김).
+    releaseSession(removed.sessionId, reason).catch(() => {});
+  }
+  persistState();
+  return true;
+}
 
 /** SW가 응답 도중 종료된 경우: 저장된 pending 세션의 결과를 REST로 회수해 사이드패널에 전달 */
 async function recoverInterruptedPrompts() {
@@ -230,28 +485,54 @@ async function recoverInterruptedPrompts() {
 
 debugLog('INFO', `Service Worker started - ${new Date().toISOString()} | extensionId=${chrome.runtime.id}`);
 
-// 탭 닫힐 때 활성 탭·탭-세션 연결 정리. TUI를 종료해도 세션이 남는 것처럼 서버의 세션(대화 기록)은 지우지 않는다
-// → /sessions로 이어갈 수 있다.
+// 탭 닫힐 때 활성 탭·탭-세션·분리 뷰 연결 정리. tabs.onRemoved 하나로 처리한다(windows.onRemoved는 중복).
 chrome.tabs.onRemoved.addListener((tabId) => {
-  activeTabs.delete(tabId);
-  tabLastShownInfo.delete(tabId);
-  const sessionId = tabSessions.get(tabId);
-  if (sessionId) {
-    releaseSession(sessionId, 'tab-closed').catch(() => {});
-    tabSessions.delete(tabId);
-  }
-  persistState();
+  afterStateReady(() => {
+    // 1) 닫힌 탭이 분리 화면 자체인 경우
+    if (cleanupClosedDetachedView(tabId, 'detached-view-closed')) return;
+
+    // 2) 닫힌 탭이 일반 탭(또는 분리 화면의 원본 탭)인 경우
+    activeTabs.delete(tabId);
+    tabLastShownInfo.delete(tabId);
+    const affectedViews = markSourceClosed(detachedViews, tabId);
+    if (affectedViews.length > 0) {
+      // 분리 화면이 이 세션을 계속 사용 중이므로 releaseSession / abort를 호출하지 않는다.
+      tabSessions.delete(tabId);
+      persistState();
+      for (const view of affectedViews) {
+        chrome.runtime.sendMessage({
+          action: 'source-tab-closed',
+          targetViewTabId: view.viewTabId,
+          sourceTabId: tabId
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    const sessionId = tabSessions.get(tabId);
+    if (sessionId) {
+      releaseSession(sessionId, 'tab-closed').catch(() => {});
+      tabSessions.delete(tabId);
+    }
+    persistState();
+  });
 });
 
+// 팝업 창 크기/위치 기억 (등록된 팝업이면서 창 상태가 normal일 때만 500ms 디바운스로 저장)
+if (chrome.windows?.onBoundsChanged?.addListener) {
+  chrome.windows.onBoundsChanged.addListener((win) => {
+    if (!stateReady || !win?.id || (win.state && win.state !== 'normal')) return;
+    chrome.tabs.query({ windowId: win.id }).then((tabs) => {
+      const hasRegisteredPopup = (tabs || []).some((t) => getView(detachedViews, t.id)?.kind === 'popup');
+      if (hasRegisteredPopup) savePopupBoundsDebounced(win);
+    }).catch(() => {});
+  });
+}
+
 // ============================================
-// 페이지 변경 감지 (사이드패널이 열린 탭에서 URL/title 변경 시 안내)
+// 페이지 변경 감지 (사이드패널·분리 화면의 원본 탭에서 URL/title 변경 시 안내)
 // ============================================
 
-/**
- * 탭의 현재 title/url을 마지막으로 표시했던 값과 비교해 변경되었으면
- * 사이드패널에 'page-changed'를 알린다. (탭이 활성 상태일 때만 즉시 알림)
- * 최초 관찰 시에는 알림 없이 기준값만 저장한다.
- */
 function notifyPageChangeIfNeeded(tabId, title, url) {
   const last = tabLastShownInfo.get(tabId);
   if (last && last.title === title && last.url === url) return;
@@ -264,23 +545,74 @@ function notifyPageChangeIfNeeded(tabId, title, url) {
   }
 }
 
-// 일반 페이지 이동 (전체 문서 로드 완료)
+// 일반 페이지 이동: ① 분리 화면이 다른 주소로 이동하면 닫힌 것과 같이 정리 ② 원본 탭 배지 재적용 및 page-changed
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status !== 'complete') return;
-  if (!activeTabs.has(tabId) || tabId !== currentActiveTabId) return;
-  notifyPageChangeIfNeeded(tabId, tab.title || '', tab.url || '');
+  afterStateReady(() => {
+    const selfView = getView(detachedViews, tabId);
+    if (selfView && changeInfo.url && !isExtensionViewUrl(changeInfo.url, chrome.runtime.id)) {
+      cleanupClosedDetachedView(tabId, 'detached-view-navigated');
+      return;
+    }
+
+    const isDetachedSource = Boolean(findBySourceTabId(detachedViews, tabId));
+    if ((changeInfo.status === 'loading' || changeInfo.status === 'complete') && isDetachedSource) {
+      applyDetachedBadge(tabId);
+    }
+    if (changeInfo.status !== 'complete') return;
+    if (!isDetachedSource && (!activeTabs.has(tabId) || tabId !== currentActiveTabId)) return;
+    if (isDetachedSource) {
+      updateSourceMeta(detachedViews, tabId, { title: tab?.title || '', url: tab?.url || '' });
+      persistState();
+    }
+    notifyPageChangeIfNeeded(tabId, tab?.title || '', tab?.url || '');
+  });
 });
+
+// Chrome 프리렌더 등으로 탭 ID가 교체되면 분리 뷰·탭 상태 키를 모두 옮기고 배지를 다시 단다.
+if (chrome.tabs?.onReplaced?.addListener) {
+  chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    afterStateReady(() => {
+      const { viewRekeyed, sourceRekeyed } = rekeyTab(detachedViews, removedTabId, addedTabId);
+      if (tabSessions.has(removedTabId)) {
+        tabSessions.set(addedTabId, tabSessions.get(removedTabId));
+        tabSessions.delete(removedTabId);
+      }
+      if (activeTabs.has(removedTabId)) {
+        activeTabs.delete(removedTabId);
+        activeTabs.add(addedTabId);
+      }
+      if (tabLastShownInfo.has(removedTabId)) {
+        tabLastShownInfo.set(addedTabId, tabLastShownInfo.get(removedTabId));
+        tabLastShownInfo.delete(removedTabId);
+      }
+      if (currentActiveTabId === removedTabId) currentActiveTabId = addedTabId;
+      if (sourceRekeyed || findBySourceTabId(detachedViews, addedTabId)) {
+        applyDetachedBadge(addedTabId);
+      }
+      if (viewRekeyed || sourceRekeyed) persistState();
+    });
+  });
+}
 
 // SPA 라우팅 (history.pushState/replaceState 기반 URL 변경)
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
   if (details.frameId !== 0) return; // 최상위 프레임만
-  if (!activeTabs.has(details.tabId) || details.tabId !== currentActiveTabId) return;
-  // SPA에서는 title이 URL 변경 직후 비동기로 갱신되는 경우가 많아 약간 지연 후 조회
-  setTimeout(() => {
-    chrome.tabs.get(details.tabId).then((tab) => {
-      if (tab) notifyPageChangeIfNeeded(details.tabId, tab.title || '', tab.url || details.url || '');
-    }).catch(() => {});
-  }, 300);
+  afterStateReady(() => {
+    const isDetachedSource = Boolean(findBySourceTabId(detachedViews, details.tabId));
+    if (!isDetachedSource && (!activeTabs.has(details.tabId) || details.tabId !== currentActiveTabId)) return;
+    setTimeout(() => {
+      chrome.tabs.get(details.tabId).then((tab) => {
+        if (!tab) return;
+        const nextTitle = tab.title || '';
+        const nextUrl = tab.url || details.url || '';
+        if (findBySourceTabId(detachedViews, details.tabId)) {
+          updateSourceMeta(detachedViews, details.tabId, { title: nextTitle, url: nextUrl });
+          persistState();
+        }
+        notifyPageChangeIfNeeded(details.tabId, nextTitle, nextUrl);
+      }).catch(() => {});
+    }, 300);
+  });
 });
 
 // ============================================
@@ -2199,26 +2531,45 @@ async function resolvePromptTabInfo(message) {
     debugLog('WARN', 'pageContentOverride rejected by validator');
     return {};
   }
-  return getCurrentTabInfo({ forPrompt: true, sessionId: message.sessionId, readPage: message.readPage === true });
+  return getCurrentTabInfo({
+    forPrompt: true,
+    sessionId: message.sessionId,
+    readPage: message.readPage === true,
+    tabId: message.tabId
+  });
 }
 
 /**
- * 현재 탭 정보를 가져오기
- * @param {{ forPrompt?: boolean, sessionId?: string, readPage?: boolean }} opts
+ * 현재 탭(또는 명시된 원본 tabId) 정보를 가져오기
+ * @param {{ forPrompt?: boolean, sessionId?: string, readPage?: boolean, tabId?: number|null }} opts
  *   forPrompt: pageContext 설정(세션별 설정이 있으면 그것)에 따라 전송할 범위만 담는다.
  *   readPage : 설정과 무관하게 이번 한 번은 본문을 읽는다(빠른 실행 버튼, "브라우저 기준으로 읽기").
+ *   tabId    : 숫자면 해당 원본 탭만 조회(실패 시 tabs.query로 폴백하지 않음). null이면 독립 세션이므로 즉시 empty.
  * 반환값의 pageRead = { mode, status: 'ok'|'short'|'failed'|null, chars, truncated, source }는 사이드패널 안내용이다.
  */
-async function getCurrentTabInfo({ forPrompt = false, sessionId = null, readPage = false } = {}) {
+async function getCurrentTabInfo({ forPrompt = false, sessionId = null, readPage = false, tabId = undefined } = {}) {
   const empty = { tabId: null, url: '', title: '', favIconUrl: '' };
   try {
+    // 명시적 null(원본 탭 닫힌 독립 세션 등)은 절대 다른 활성 탭으로 폴백하지 않는다.
+    if (tabId === null) return { ...empty, pageRead: { mode: 'off', status: null } };
+
     let mode = 'basic';
     if (readPage) mode = 'full';
     else if (forPrompt) mode = (await getSessionPageContext(sessionId)) || await getPageContextMode();
     if (mode === 'off') return { ...empty, pageRead: { mode, status: null } };
 
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) return empty;
+    let tab = null;
+    if (typeof tabId === 'number') {
+      try {
+        tab = await chrome.tabs.get(tabId);
+      } catch {
+        return empty;
+      }
+    } else {
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      tab = active || null;
+    }
+    if (!tab?.id || isExtensionViewUrl(tab.url, chrome.runtime.id)) return empty;
 
     const result = {
       tabId: tab.id,
@@ -2718,17 +3069,29 @@ async function fetchSessionHud(sessionId, { forceLimits = false } = {}) {
 }
 
 /**
+ * 서버에 세션이 있는지 3가지 상태로 확인한다:
+ * - 'ok'      : 200 응답 (세션 존재)
+ * - 'gone'    : 404 응답 (세션 확실히 없음)
+ * - 'unknown' : 네트워크 오류·5xx·타임아웃 (확인 불가 — 기존 세션 폐기 금지)
+ */
+async function probeSession(port, sessionId) {
+  try {
+    const v2 = (await apiFor(port)) === 'v2';
+    const res = await ocFetch(`http://127.0.0.1:${port}${v2 ? '/api' : ''}/session/${encodeURIComponent(sessionId)}`);
+    if (res.ok) return 'ok';
+    if (res.status === 404) return 'gone';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
  * 세션이 서버에 실제로 아직 존재하는지 가볍게 확인한다.
  * GET /session/{id}는 존재 시 200, 없으면 404를 반환한다(실측 확인).
  */
 async function checkSessionExists(port, sessionId) {
-  try {
-    const v2 = (await apiFor(port)) === 'v2';
-    const res = await ocFetch(`http://127.0.0.1:${port}${v2 ? '/api' : ''}/session/${encodeURIComponent(sessionId)}`);
-    return res.ok;
-  } catch {
-    return false;
-  }
+  return (await probeSession(port, sessionId)) === 'ok';
 }
 
 // 사용자 응답을 기다리는 권한/질문 요청: sessionId -> Map(requestId -> part).
@@ -3491,6 +3854,8 @@ async function syncModelFromServer(port) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
+      await stateLoaded;
+      const senderViewTabId = typeof sender?.tab?.id === 'number' ? sender.tab.id : null;
       switch (message.action) {
         case 'init-server':
           const port = await ensureOpenCodeServer({ userInitiated: true });
@@ -3525,12 +3890,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           });
           break;
 
-        case 'create-session':
+        case 'create-session': {
           const sessionId = await createSession(message.title || 'New Chat');
           currentSessionId = sessionId;
-          if (message.tabId) { tabSessions.set(message.tabId, sessionId); persistState(); }
+          const view = senderViewTabId != null ? getView(detachedViews, senderViewTabId) : null;
+          if (view) {
+            updateViewSession(detachedViews, { viewTabId: senderViewTabId, newSessionId: sessionId });
+            if (!view.sourceClosed && typeof view.sourceTabId === 'number') {
+              tabSessions.set(view.sourceTabId, sessionId);
+            }
+            persistState();
+          } else if (message.tabId) {
+            tabSessions.set(message.tabId, sessionId);
+            persistState();
+          }
           sendResponse({ success: true, sessionId });
           break;
+        }
 
         case 'list-sessions': {
           const port = await ensureOpenCodeServer();
@@ -3588,14 +3964,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'switch-session': {
           const port = await ensureOpenCodeServer();
           if (!port) { sendResponse({ success: false, error: 'OpenCode 서버 연결 실패' }); break; }
+          const senderView = senderViewTabId != null ? getView(detachedViews, senderViewTabId) : null;
+          // 충돌 검사는 분리 화면만 대상으로 한다(activeTabs는 X로 닫아도 남으므로 패널 판정에 쓰지 않는다).
+          // 또한 conflict 응답에는 error를 넣지 않아야 sendMessageToBackground가 reject하지 않고 conflict를 전달한다.
+          const conflictView = findBySessionId(detachedViews, message.sessionId, { excludeViewTabId: senderViewTabId });
+          if (conflictView) {
+            if (await isViewTabAlive(conflictView)) {
+              sendResponse({ success: false, conflict: { viewTabId: conflictView.viewTabId } });
+              break;
+            }
+            cleanupClosedDetachedView(conflictView.viewTabId, 'stale-conflict');
+          }
           if (!(await checkSessionExists(port, message.sessionId))) {
             sendResponse({ success: false, error: '세션을 찾을 수 없습니다' });
             break;
           }
           sessions.set(message.sessionId, { id: message.sessionId, created: Date.now(), port, active: true });
-          if (message.tabId) { tabSessions.set(message.tabId, message.sessionId); persistState(); }
+          const effectiveSourceTabId = senderView
+            ? (senderView.sourceClosed ? null : senderView.sourceTabId)
+            : (typeof message.tabId === 'number' ? message.tabId : null);
+          if (senderView) {
+            updateViewSession(detachedViews, { viewTabId: senderViewTabId, newSessionId: message.sessionId });
+            if (!senderView.sourceClosed && typeof senderView.sourceTabId === 'number') {
+              tabSessions.set(senderView.sourceTabId, message.sessionId);
+            }
+            persistState();
+          } else if (message.tabId) {
+            tabSessions.set(message.tabId, message.sessionId);
+            persistState();
+          }
           currentSessionId = message.sessionId;
-          debugLog('INFO', `switch-session: tabId=${message.tabId}, sessionId=${message.sessionId}`);
+          debugLog('INFO', `switch-session: tabId=${effectiveSourceTabId ?? 'none'}, viewTabId=${senderViewTabId ?? 'panel'}, sessionId=${message.sessionId}`);
           sendResponse({ success: true, sessionId: message.sessionId });
           break;
         }
@@ -3736,7 +4135,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   content: final,
                   error: error,
                   ...(replacedSessionId && { newSessionId: replacedSessionId })
-                });
+                }).catch(() => {});
               },
               (part) => {
                 chrome.runtime.sendMessage({
@@ -3763,6 +4162,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               for (const [tabId, sid] of tabSessions) {
                 if (sid === message.sessionId) { tabSessions.set(tabId, newId); break; }
               }
+              updateViewSession(detachedViews, {
+                viewTabId: senderViewTabId,
+                oldSessionId: message.sessionId,
+                newSessionId: newId
+              });
               persistState();
 
               await doSendMessage(newId);
@@ -3778,22 +4182,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // 사이드패널의 exit: 이 탭의 패널을 닫고 세션 연결을 끊는다. 서버 세션(대화 기록)은 지우지 않는다
         // (탭을 닫을 때와 다름) → /sessions로 이어갈 수 있고, 다음에 패널을 열면 get-tab-session이 새 세션을 만든다.
         case 'exit-panel': {
-          const { tabId, sessionId } = message;
+          const { tabId, sessionId, viewMode } = message;
+          const exitViewTabId = senderViewTabId;
           if (sessionId) {
             stopPromptStream(sessionId); // 응답 중이었다면 사이드패널이 cancel-message로 이미 중단했다
             pendingInteractions.delete(sessionId);
           }
-          if (tabId != null) {
-            tabSessions.delete(tabId);
-            activeTabs.delete(tabId);
-            tabLastShownInfo.delete(tabId);
-            persistState();
+          const removedView = exitViewTabId != null ? removeView(detachedViews, exitViewTabId) : null;
+          redockSnapshots.delete(exitViewTabId);
+          const effectiveTabId = tabId ?? (removedView && !removedView.sourceClosed ? removedView.sourceTabId : null);
+          if (effectiveTabId != null) {
+            clearDetachedBadge(effectiveTabId);
+            tabSessions.delete(effectiveTabId);
+            activeTabs.delete(effectiveTabId);
+            tabLastShownInfo.delete(effectiveTabId);
           }
-          debugLog('INFO', `exit-panel: tabId=${tabId ?? 'none'}, sessionId=${sessionId || 'none'} (session kept on server)`);
+          if (removedView || effectiveTabId != null) persistState();
+          debugLog('INFO', `exit-panel: tabId=${effectiveTabId ?? 'none'}, viewTabId=${exitViewTabId ?? 'panel'}, sessionId=${sessionId || 'none'} (session kept on server)`);
           sendResponse({ success: true });
           // 이 탭 전용 패널을 비활성화하면 패널이 닫힌다(탭 전환 때와 같은 방식). 응답을 먼저 보낸 뒤 닫는다.
-          if (tabId != null && chrome.sidePanel) {
-            chrome.sidePanel.setOptions({ tabId, enabled: false }).catch((e) => {
+          if (viewMode !== 'tab' && viewMode !== 'popup' && effectiveTabId != null && chrome.sidePanel) {
+            chrome.sidePanel.setOptions({ tabId: effectiveTabId, enabled: false }).catch((e) => {
               debugLog('WARN', `exit-panel: sidePanel.setOptions failed - ${e.message}`);
             });
           }
@@ -3892,18 +4301,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
 
         case 'has-tab-session':
-          sendResponse({ has: tabSessions.has(message.tabId) });
+          sendResponse({
+            has: tabSessions.has(message.tabId) && !findBySourceTabId(detachedViews, message.tabId)
+          });
           break;
 
         case 'get-tab-session': {
           const tabId = message.tabId;
           const reason = message.reason || 'unknown';
+          // 2차 방어선: SW Cold Start 직후 Side Panel이 열렸더라도 이미 분리 화면이 살아 있으면 그쪽 정보를 돌려준다.
+          if (tabId) {
+            const existingView = findBySourceTabId(detachedViews, tabId);
+            if (existingView) {
+              const alive = await isViewTabAlive(existingView);
+              if (alive) {
+                sendResponse({
+                  success: true,
+                  sessionId: existingView.sessionId,
+                  isNew: false,
+                  detached: {
+                    kind: existingView.kind,
+                    viewTabId: existingView.viewTabId
+                  }
+                });
+                break;
+              }
+              cleanupClosedDetachedView(existingView.viewTabId, 'stale-get-tab-session');
+            }
+          }
           const existingId = tabId ? tabSessions.get(tabId) : null;
           let hasInSessions = existingId ? sessions.has(existingId) : false;
 
-          // 인메모리 sessions Map은 SW 재시작 시 소실되지만 tabSessions(storage.session)는
-          // 유지된다. 이 경우 서버에 세션이 실제로 남아있는지 먼저 확인해, 있는데도
-          // 불필요하게 폐기하고 새로 만드는 것(=대화 내역 접근 경로 상실)을 막는다.
           if (existingId && !hasInSessions) {
             const port = await ensureOpenCodeServer();
             if (port) {
@@ -3918,7 +4346,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           debugLog('INFO', `get-tab-session: reason=${reason}, tabId=${tabId}, existingId=${existingId || 'none'}, hasInSessions=${hasInSessions}`);
           if (existingId && hasInSessions) {
-            sendResponse({ success: true, sessionId: existingId, isNew: false });
+            const draft = await consumeViewDraft(existingId);
+            sendResponse({ success: true, sessionId: existingId, isNew: false, ...(draft && { draft }) });
           } else {
             debugLog('WARN', `get-tab-session: recreating - reason=${reason}, tabId=${tabId}, discardedSessionId=${existingId || 'none'}, cause=${!existingId ? 'no tabSessions entry' : 'not in sessions map, server confirmed gone'}`);
             const newId = await createSession(message.title || 'New Chat');
@@ -3999,7 +4428,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               // 이전 대화는 서버에 남긴다(/sessions로 다시 불러오면 원래 폴더로 이어진다)
               await releaseSession(oldSessionId, 'working-directory-changed');
               newSessionId = await createSession('Chrome Extension Chat');
-              if (tabId) tabSessions.set(tabId, newSessionId);
+              const senderView = senderViewTabId != null ? getView(detachedViews, senderViewTabId) : null;
+              if (senderView) {
+                updateViewSession(detachedViews, { viewTabId: senderViewTabId, oldSessionId, newSessionId });
+                if (!senderView.sourceClosed && typeof senderView.sourceTabId === 'number') {
+                  tabSessions.set(senderView.sourceTabId, newSessionId);
+                }
+              } else if (tabId) {
+                tabSessions.set(tabId, newSessionId);
+              }
               persistState();
               debugLog('INFO', `Working directory changed - session recreated (old=${oldSessionId} @ ${previous}, new=${newSessionId} @ ${effective})`);
             } catch (e) {
@@ -4178,7 +4615,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
 
         case 'get-tab-info':
-          const currentTabInfo = await getCurrentTabInfo();
+          const currentTabInfo = await getCurrentTabInfo({ tabId: message.tabId });
           sendResponse(currentTabInfo);
           break;
 
@@ -4452,6 +4889,347 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'detach-view': {
+          const result = await enqueueViewOp(async () => {
+            const targetMode = message.targetMode === 'popup' ? 'popup' : 'tab';
+            const senderView = senderViewTabId != null ? getView(detachedViews, senderViewTabId) : null;
+            const isSwitch = Boolean(senderView);
+            const sourceTabId = isSwitch
+              ? (senderView.sourceClosed ? null : senderView.sourceTabId)
+              : (typeof message.sourceTabId === 'number' ? message.sourceTabId : null);
+            const sessionId = (isSwitch ? senderView.sessionId : null)
+              || message.sessionId
+              || (sourceTabId != null ? tabSessions.get(sourceTabId) : null);
+            if (!sessionId) return { success: false, error: '세션이 없습니다.' };
+
+            let sourceTitle = (isSwitch ? senderView.sourceTitle : '') || (typeof message.sourceTitle === 'string' ? message.sourceTitle : '');
+            let sourceUrl = (isSwitch ? senderView.sourceUrl : '') || (typeof message.sourceUrl === 'string' ? message.sourceUrl : '');
+            let sourceClosed = sourceTabId == null;
+            if (sourceTabId != null) {
+              try {
+                const srcTab = await chrome.tabs.get(sourceTabId);
+                if (srcTab?.id) {
+                  sourceTitle = srcTab.title || sourceTitle;
+                  sourceUrl = srcTab.url || sourceUrl;
+                } else {
+                  sourceClosed = true;
+                }
+              } catch {
+                sourceClosed = true;
+              }
+            }
+
+            // 1) 이미 다른 살아 있는 분리 화면이 같은 원본 탭 또는 세션을 점유 중이면 포커스만 이동
+            // (패널에서 분리할 때는 focusedExisting: true로 돌려 초안을 버리지 않게 패널을 닫지 않는다)
+            const excludeViewTabId = isSwitch ? senderViewTabId : null;
+            const existing = (sourceTabId != null ? findBySourceTabId(detachedViews, sourceTabId, { excludeViewTabId }) : null)
+              || findBySessionId(detachedViews, sessionId, { excludeViewTabId });
+            if (existing) {
+              if (await isViewTabAlive(existing)) {
+                await focusDetachedView(existing);
+                return { success: true, focusedExisting: true, viewTabId: existing.viewTabId };
+              }
+              cleanupClosedDetachedView(existing.viewTabId, 'stale-detach');
+            }
+
+            // 2) 초안 저장 (생성 실패 시 삭제)
+            const savedDraft = await saveViewDraft(sessionId, message.draft);
+
+            // 3) 새 탭 또는 팝업 창 생성 (실패 시 패널/이전 화면 유지)
+            const url = buildDetachedViewUrl(targetMode, {
+              sourceTabId: sourceClosed ? null : sourceTabId,
+              sessionId
+            });
+            let newViewTabId = null;
+            try {
+              if (targetMode === 'popup') {
+                const otherPopups = countPopups(detachedViews) - (senderView?.kind === 'popup' ? 1 : 0);
+                const win = await createPopupWindowWithBounds(url, Math.max(0, otherPopups));
+                newViewTabId = win?.tabs?.[0]?.id ?? null;
+              } else {
+                const createOpts = { url, active: true };
+                if (!sourceClosed && sourceTabId != null) {
+                  try {
+                    const srcTab = await chrome.tabs.get(sourceTabId);
+                    if (srcTab?.windowId != null) createOpts.windowId = srcTab.windowId;
+                    if (typeof srcTab?.index === 'number') createOpts.index = srcTab.index + 1;
+                    createOpts.openerTabId = sourceTabId;
+                  } catch {}
+                }
+                const createdTab = await chrome.tabs.create(createOpts);
+                newViewTabId = createdTab?.id ?? null;
+              }
+              if (typeof newViewTabId !== 'number') throw new Error('분리 화면 생성에 실패했습니다.');
+            } catch (e) {
+              if (savedDraft) await deleteViewDraft(sessionId);
+              return { success: false, error: e?.message || '분리 화면 생성에 실패했습니다.' };
+            }
+
+            // 4) 등록: 전환이면 replaceView로 원자 교체 후 이전 화면을 background가 닫는다
+            const entry = {
+              viewTabId: newViewTabId,
+              kind: targetMode,
+              sourceTabId: sourceClosed ? null : sourceTabId,
+              sourceClosed,
+              sessionId,
+              sourceTitle,
+              sourceUrl
+            };
+            if (isSwitch) {
+              replaceView(detachedViews, senderViewTabId, entry);
+            } else {
+              upsertView(detachedViews, entry);
+            }
+
+            if (!sourceClosed && sourceTabId != null) {
+              tabSessions.set(sourceTabId, sessionId);
+              activeTabs.delete(sourceTabId);
+              tabLastShownInfo.set(sourceTabId, { title: sourceTitle, url: sourceUrl });
+              applyDetachedBadge(sourceTabId);
+              chrome.sidePanel?.setOptions({ tabId: sourceTabId, enabled: false }).catch(() => {});
+            }
+            persistState();
+
+            if (isSwitch && senderViewTabId !== newViewTabId) {
+              chrome.tabs.remove(senderViewTabId).catch(() => {});
+            }
+            debugLog('INFO', `detach-view: mode=${targetMode}, switch=${isSwitch}, sourceTabId=${sourceTabId ?? 'none'}, viewTabId=${newViewTabId}, sessionId=${sessionId}`);
+            return { success: true, focusedExisting: false, viewTabId: newViewTabId };
+          });
+          sendResponse(result);
+          break;
+        }
+
+        case 'register-detached-view': {
+          // 서버 연결과 완전히 분리: 서버가 꺼져 있어도 출처 바·⤡·초안이 즉시 동작해야 한다.
+          const result = await enqueueViewOp(async () => {
+            const viewTabId = senderViewTabId;
+            if (typeof viewTabId !== 'number') {
+              return { success: false, error: '분리 화면 탭 정보를 확인할 수 없습니다.' };
+            }
+            const kind = message.mode === 'popup' ? 'popup' : 'tab';
+            const bootMatches = Boolean(message.boot && currentBootId && message.boot === currentBootId);
+            const urlSourceTabId = bootMatches && typeof message.sourceTabId === 'number' ? message.sourceTabId : null;
+            const urlSessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
+
+            // 1) 같은 viewTabId 항목이 이미 있으면(F5, 다시 연결, 직전 선등록) 레지스트리가 URL보다 우선한다.
+            const selfExisting = getView(detachedViews, viewTabId);
+            if (selfExisting) {
+              if (!selfExisting.sourceClosed && typeof selfExisting.sourceTabId === 'number') {
+                try {
+                  const srcTab = await chrome.tabs.get(selfExisting.sourceTabId);
+                  if (srcTab?.id && !isExtensionViewUrl(srcTab.url, chrome.runtime.id)) {
+                    selfExisting.sourceTitle = srcTab.title || selfExisting.sourceTitle;
+                    selfExisting.sourceUrl = srcTab.url || selfExisting.sourceUrl;
+                    tabLastShownInfo.set(srcTab.id, { title: selfExisting.sourceTitle, url: selfExisting.sourceUrl });
+                    applyDetachedBadge(srcTab.id);
+                  } else {
+                    markSourceClosed(detachedViews, selfExisting.sourceTabId);
+                  }
+                } catch {
+                  markSourceClosed(detachedViews, selfExisting.sourceTabId);
+                }
+                persistState();
+              }
+              const draft = await consumeViewDraft(selfExisting.sessionId);
+              return {
+                success: true,
+                viewTabId,
+                entry: { ...selfExisting },
+                bootId: currentBootId,
+                ...(draft && { draft })
+              };
+            }
+
+            // 2) 다른 살아 있는 화면이 같은 원본 또는 세션을 가짐 (탭 복제)
+            const dup = (urlSourceTabId != null ? findBySourceTabId(detachedViews, urlSourceTabId, { excludeViewTabId: viewTabId }) : null)
+              || (urlSessionId ? findBySessionId(detachedViews, urlSessionId, { excludeViewTabId: viewTabId }) : null);
+            if (dup) {
+              if (await isViewTabAlive(dup)) {
+                return { success: false, duplicate: true, existingViewTabId: dup.viewTabId };
+              }
+              cleanupClosedDetachedView(dup.viewTabId, 'stale-duplicate');
+            }
+
+            // 3) 항목이 없을 때: boot 불일치 → 원본 탭을 조회하지 않고 독립 세션; boot 일치 → 원본 탭 있으면 재연결
+            let sourceTabId = null;
+            let sourceTitle = '';
+            let sourceUrl = '';
+            let sourceClosed = true;
+            if (bootMatches && urlSourceTabId != null) {
+              try {
+                const srcTab = await chrome.tabs.get(urlSourceTabId);
+                if (srcTab?.id && !isExtensionViewUrl(srcTab.url, chrome.runtime.id)) {
+                  sourceTabId = srcTab.id;
+                  sourceTitle = srcTab.title || '';
+                  sourceUrl = srcTab.url || '';
+                  sourceClosed = false;
+                }
+              } catch {
+                sourceClosed = true;
+              }
+            }
+
+            const entry = upsertView(detachedViews, {
+              viewTabId,
+              kind,
+              sourceTabId,
+              sourceClosed,
+              sessionId: urlSessionId,
+              sourceTitle,
+              sourceUrl
+            });
+
+            if (!sourceClosed && sourceTabId != null) {
+              if (urlSessionId) tabSessions.set(sourceTabId, urlSessionId);
+              if (activeTabs.has(sourceTabId)) {
+                activeTabs.delete(sourceTabId);
+                chrome.sidePanel?.setOptions({ tabId: sourceTabId, enabled: false }).catch(() => {});
+              }
+              tabLastShownInfo.set(sourceTabId, { title: sourceTitle, url: sourceUrl });
+              applyDetachedBadge(sourceTabId);
+            }
+            persistState();
+
+            const draft = await consumeViewDraft(entry?.sessionId);
+            return {
+              success: true,
+              viewTabId,
+              entry: { ...entry },
+              bootId: currentBootId,
+              ...(draft && { draft })
+            };
+          });
+          sendResponse(result);
+          break;
+        }
+
+        case 'ensure-detached-session': {
+          const view = senderViewTabId != null ? getView(detachedViews, senderViewTabId) : null;
+          if (!view) {
+            sendResponse({ success: false, error: '등록된 분리 화면이 아닙니다.' });
+            break;
+          }
+          const port = await ensureOpenCodeServer();
+          if (!port) {
+            sendResponse({ success: true, status: 'unknown', sessionId: view.sessionId });
+            break;
+          }
+          let sid = view.sessionId;
+          if (sid) {
+            if (sessions.has(sid)) {
+              sendResponse({ success: true, status: 'ok', sessionId: sid });
+              break;
+            }
+            const probe = await probeSession(port, sid);
+            if (probe === 'ok') {
+              sessions.set(sid, { id: sid, created: Date.now(), port, active: true });
+              sendResponse({ success: true, status: 'ok', sessionId: sid });
+              break;
+            }
+            if (probe === 'unknown') {
+              // 네트워크 오류 등은 세션을 폐기하지 않고 유지한다.
+              sendResponse({ success: true, status: 'unknown', sessionId: sid });
+              break;
+            }
+          }
+          // gone(404) 또는 sessionId 없음 → 새 세션 생성
+          const newId = await createSession(view.sourceTitle || 'New Chat');
+          updateViewSession(detachedViews, { viewTabId: senderViewTabId, newSessionId: newId });
+          if (!view.sourceClosed && typeof view.sourceTabId === 'number') {
+            tabSessions.set(view.sourceTabId, newId);
+          }
+          persistState();
+          sendResponse({ success: true, status: 'recreated', sessionId: newId });
+          break;
+        }
+
+        case 'focus-source-tab': {
+          const view = senderViewTabId != null ? getView(detachedViews, senderViewTabId) : null;
+          const sourceTabId = view && !view.sourceClosed ? view.sourceTabId : null;
+          if (typeof sourceTabId !== 'number') {
+            sendResponse({ success: false, closed: true });
+            break;
+          }
+          try {
+            const tab = await chrome.tabs.get(sourceTabId);
+            if (!tab?.id) throw new Error('missing');
+            await chrome.tabs.update(tab.id, { active: true });
+            if (typeof tab.windowId === 'number' && chrome.windows?.update) {
+              await chrome.windows.update(tab.windowId, { focused: true });
+            }
+            sendResponse({ success: true, closed: false });
+          } catch {
+            const affected = markSourceClosed(detachedViews, sourceTabId);
+            if (affected.length) persistState();
+            sendResponse({ success: false, closed: true });
+          }
+          break;
+        }
+
+        case 'focus-detached-view': {
+          // 등록된 분리 화면만 포커스 허용
+          const view = typeof message.viewTabId === 'number' ? getView(detachedViews, message.viewTabId) : null;
+          const ok = view ? await focusDetachedView(view) : false;
+          sendResponse({ success: ok });
+          break;
+        }
+
+        case 'redock-commit': {
+          const result = await enqueueViewOp(async () => {
+            const viewTabId = senderViewTabId;
+            const entry = viewTabId != null ? getView(detachedViews, viewTabId) : null;
+            if (!entry || entry.sourceClosed || typeof entry.sourceTabId !== 'number') {
+              return { success: false, error: '원본 탭이 닫혀 사이드패널로 돌아갈 수 없습니다.' };
+            }
+            const targetTabId = entry.sourceTabId;
+            const prevActive = activeTabs.has(targetTabId);
+            const snapshot = { entry: { ...entry }, prevActive, draftSessionId: null };
+
+            removeView(detachedViews, viewTabId);
+            if (entry.sessionId) {
+              tabSessions.set(targetTabId, entry.sessionId);
+              if (await saveViewDraft(entry.sessionId, message.draft)) {
+                snapshot.draftSessionId = entry.sessionId;
+              }
+            }
+            activeTabs.add(targetTabId);
+            clearDetachedBadge(targetTabId);
+            redockSnapshots.set(viewTabId, snapshot);
+            persistState();
+            return { success: true, targetTabId };
+          });
+          sendResponse(result);
+          break;
+        }
+
+        case 'redock-rollback': {
+          const result = await enqueueViewOp(async () => {
+            const viewTabId = senderViewTabId;
+            const snap = viewTabId != null ? redockSnapshots.get(viewTabId) : null;
+            if (!snap) return { success: true };
+            redockSnapshots.delete(viewTabId);
+            upsertView(detachedViews, snap.entry);
+            if (snap.draftSessionId) await deleteViewDraft(snap.draftSessionId);
+            if (!snap.entry.sourceClosed && typeof snap.entry.sourceTabId === 'number') {
+              if (!snap.prevActive) activeTabs.delete(snap.entry.sourceTabId);
+              applyDetachedBadge(snap.entry.sourceTabId);
+              chrome.sidePanel?.setOptions({ tabId: snap.entry.sourceTabId, enabled: false }).catch(() => {});
+            }
+            persistState();
+            return { success: true };
+          });
+          sendResponse(result);
+          break;
+        }
+
+        case 'get-session-page-context': {
+          const sid = message.sessionId;
+          const mode = sid ? await getSessionPageContext(sid) : null;
+          sendResponse({ success: true, mode });
+          break;
+        }
+
         default:
           sendResponse({ error: 'Unknown action' });
       }
@@ -4496,7 +5274,11 @@ function createContextMenus() {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.lang) createContextMenus();
+  if (area === 'local' && changes.lang) {
+    uiLang = changes.lang.newValue === 'en' ? 'en' : 'ko';
+    createContextMenus();
+    refreshAllDetachedBadgeTitles();
+  }
 });
 
 // Chrome이 Web Store에서 새 버전을 받아 두면 알려준다. 적용(reload)은 사용자가 고른 시점에 한다.
@@ -4518,33 +5300,77 @@ chrome.runtime.onUpdateAvailable.addListener((details) => {
 chrome.runtime.onInstalled.addListener(createContextMenus);
 chrome.runtime.onStartup.addListener(createContextMenus);
 
+function markPanelOpened(tab, { reason } = {}) {
+  activeTabs.add(tab.id);
+  currentActiveTabId = tab.id;
+  tabLastShownInfo.set(tab.id, { title: tab.title || '', url: tab.url || '' });
+  persistState();
+  if (reason) {
+    setTimeout(() => {
+      chrome.runtime.sendMessage({ action: 'reinit-for-tab', tabId: tab.id, reason }).catch(() => {});
+    }, 300);
+  } else {
+    chrome.runtime.sendMessage({ action: 'reinit-for-tab', tabId: tab.id }).catch(() => {});
+  }
+}
+
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== 'send-to-opencode') return;
 
   const selectionText = info.selectionText;
   if (!selectionText || !tab?.id) return;
+  // 분리 화면 자체 위에서의 우클릭은 무시한다.
+  if (isExtensionViewUrl(tab.url, chrome.runtime.id)) return;
+
+  // 이미 분리 화면이 열려 있는 원본 탭이면 그 화면으로 포커스 + 선택 텍스트 전달
+  if (stateReady) {
+    const view = findBySourceTabId(detachedViews, tab.id);
+    if (view) {
+      chrome.storage.local.set({ pendingContextText: { tabId: tab.id, text: selectionText } })
+        .then(async () => {
+          const ok = await focusDetachedView(view);
+          if (ok) {
+            chrome.runtime.sendMessage({
+              action: 'consume-context-text',
+              targetViewTabId: view.viewTabId,
+              tabId: tab.id
+            }).catch(() => {});
+          }
+        });
+      return;
+    }
+  }
 
   // user gesture 컨텍스트 안에서 await 없이 동기 호출
-  chrome.sidePanel.setOptions({
-    tabId: tab.id,
-    path: 'sidepanel/sidepanel.html',
-    enabled: true
-  });
+  chrome.sidePanel.setOptions(panelOptions(tab.id));
   chrome.sidePanel.open({ tabId: tab.id }).catch((e) => {
     console.error('사이드패널 열기 실패:', e.message);
   });
-  activeTabs.add(tab.id);
-  currentActiveTabId = tab.id;
-  tabLastShownInfo.set(tab.id, { title: tab.title || '', url: tab.url || '' });
-  persistState();
 
-  // 비동기 작업은 패널 열기 이후에
+  if (!stateReady) {
+    chrome.storage.local.set({ pendingContextText: { tabId: tab.id, text: selectionText } })
+      .then(() => stateLoaded)
+      .then(async () => {
+        const view = findBySourceTabId(detachedViews, tab.id);
+        if (view) {
+          chrome.sidePanel.setOptions({ tabId: tab.id, enabled: false }).catch(() => {});
+          const ok = await focusDetachedView(view);
+          if (ok) {
+            chrome.runtime.sendMessage({
+              action: 'consume-context-text',
+              targetViewTabId: view.viewTabId,
+              tabId: tab.id
+            }).catch(() => {});
+          }
+          return;
+        }
+        markPanelOpened(tab, { reason: 'context-menu' });
+      });
+    return;
+  }
+
   chrome.storage.local.set({ pendingContextText: { tabId: tab.id, text: selectionText } })
-    .then(() => {
-      setTimeout(() => {
-        chrome.runtime.sendMessage({ action: 'reinit-for-tab', tabId: tab.id, reason: 'context-menu' }).catch(() => {});
-      }, 300);
-    });
+    .then(() => markPanelOpened(tab, { reason: 'context-menu' }));
 });
 
 // ============================================
@@ -4563,42 +5389,64 @@ try {
 
 // async/await 없이 동기 호출 — user gesture 컨텍스트 유지 필수
 chrome.action.onClicked.addListener((tab) => {
+  if (!tab?.id || isExtensionViewUrl(tab.url, chrome.runtime.id)) return;
+
+  if (stateReady) {
+    const view = findBySourceTabId(detachedViews, tab.id);
+    if (view) {
+      focusDetachedView(view);
+      return;
+    }
+  }
+
   if (!chrome.sidePanel) return;
-  // enabled: true 먼저 (await 없음)
-  chrome.sidePanel.setOptions({
-    tabId: tab.id,
-    path: 'sidepanel/sidepanel.html',
-    enabled: true
-  });
-  // open()은 바로 호출 — 여전히 gesture 컨텍스트 안
+  chrome.sidePanel.setOptions(panelOptions(tab.id));
   chrome.sidePanel.open({ tabId: tab.id }).catch((e) => {
     console.error('사이드패널 열기 실패:', e.message);
   });
-  activeTabs.add(tab.id);
-  currentActiveTabId = tab.id;
-  tabLastShownInfo.set(tab.id, { title: tab.title || '', url: tab.url || '' });
-  persistState();
-  chrome.runtime.sendMessage({ action: 'reinit-for-tab', tabId: tab.id }).catch(() => {});
+
+  if (stateReady) {
+    markPanelOpened(tab);
+    return;
+  }
+
+  // 콜드 스타트 보정: 복원 완료 후 이미 분리된 탭이었다면 패널을 닫고 분리 화면으로 포커스
+  stateLoaded.then(() => {
+    const view = findBySourceTabId(detachedViews, tab.id);
+    if (!view) {
+      markPanelOpened(tab);
+      return;
+    }
+    chrome.sidePanel.setOptions({ tabId: tab.id, enabled: false }).catch(() => {});
+    focusDetachedView(view);
+  });
 });
 
-// 탭 전환 시 — 활성 탭이면 Panel 유지, 아니면 닫기
+// 탭 전환 시 — 등록된 분리 화면이면 currentActiveTabId를 건드리지 않고 즉시 반환
 chrome.tabs.onActivated.addListener(({ tabId }) => {
-  currentActiveTabId = tabId;
-  persistState();
+  afterStateReady(() => {
+    if (getView(detachedViews, tabId)) {
+      if (chrome.sidePanel) chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
+      return;
+    }
 
-  if (activeTabs.has(tabId)) {
-    // 비활성 상태에서 페이지가 바뀌었을 수 있으니 복귀 시점에 비교
-    chrome.tabs.get(tabId).then((tab) => {
-      if (tab) notifyPageChangeIfNeeded(tabId, tab.title || '', tab.url || '');
-    }).catch(() => {});
-  }
+    currentActiveTabId = tabId;
+    persistState();
 
-  if (!chrome.sidePanel) return;
-  if (activeTabs.has(tabId)) {
-    chrome.sidePanel.setOptions({ tabId, path: 'sidepanel/sidepanel.html', enabled: true }).catch(() => {});
-  } else {
-    chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
-  }
+    if (activeTabs.has(tabId)) {
+      // 비활성 상태에서 페이지가 바뀌었을 수 있으니 복귀 시점에 비교
+      chrome.tabs.get(tabId).then((tab) => {
+        if (tab) notifyPageChangeIfNeeded(tabId, tab.title || '', tab.url || '');
+      }).catch(() => {});
+    }
+
+    if (!chrome.sidePanel) return;
+    if (activeTabs.has(tabId) && !findBySourceTabId(detachedViews, tabId)) {
+      chrome.sidePanel.setOptions(panelOptions(tabId)).catch(() => {});
+    } else {
+      chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
+    }
+  });
 });
 
 // ============================================

@@ -7,6 +7,24 @@ I18N.ready.then(function() {
   // 전송/중단 버튼 아이콘(정적 문자열)
   const SEND_ICON_SVG = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
   const STOP_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/></svg>';
+  const EXPAND_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
+  const REDOCK_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>';
+  const TAB_MODE_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 4v5"/></svg>';
+  const POPUP_MODE_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="13" height="11" rx="2"/><path d="M8 19h11a2 2 0 0 0 2-2V9"/></svg>';
+  const LINK_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>';
+  const BROKEN_LINK_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.84 12.25l1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M5.17 11.75l-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71"/><path d="M8 2v3M2 8h3M16 19v3M19 16h3"/></svg>';
+
+  // 뷰 모드 판별: panel(기본 Side Panel) | tab(새 탭, 원본 탭 고정) | popup(별도 팝업 창, 원본 탭 고정)
+  const initialQuery = new URLSearchParams(location.search);
+  const viewMode = initialQuery.get('mode') === 'tab' ? 'tab'
+    : initialQuery.get('mode') === 'popup' ? 'popup'
+    : 'panel';
+  const isDetachedView = viewMode !== 'panel';
+  const initialPanelTabId = /^\d+$/.test(initialQuery.get('panelTab') || '') ? Number(initialQuery.get('panelTab')) : null;
+  const initialSourceTabId = /^\d+$/.test(initialQuery.get('sourceTabId') || '') ? Number(initialQuery.get('sourceTabId')) : null;
+  const initialSessionIdParam = initialQuery.get('sessionId') || null;
+  const initialBootIdParam = initialQuery.get('boot') || '';
+  document.body.dataset.viewMode = viewMode;
 
   const MD_SANITIZE_CONFIG = {
     FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'option',
@@ -64,6 +82,11 @@ I18N.ready.then(function() {
   const agentDot = document.getElementById('agent-dot');
   const agentNameEl = document.getElementById('agent-name');
 
+  const viewModeBtn = document.getElementById('view-mode-btn');
+  const viewModeDropdown = document.getElementById('view-mode-dropdown');
+  const pageBarContextStatus = document.getElementById('page-bar-context-status');
+  const sourceTabBtn = document.getElementById('source-tab-btn');
+
   const mcpBtn = document.getElementById('mcp-btn');
   const mcpDropdown = document.getElementById('mcp-dropdown');
   const settingsBtn = document.getElementById('settings-btn');
@@ -76,6 +99,12 @@ I18N.ready.then(function() {
 
   let currentSessionId = null;
   let currentTabId = null;
+  let selfViewTabId = null;
+  let sourceClosed = false;
+  let detachedRegistered = false;
+  let currentBootId = initialBootIdParam;
+  let detachedSourceTitle = '';
+  let pendingDraftAgentName = null;
   let isLoading = false;
   let currentPageUrl = ''; // 이 패널이 보여 주는 탭의 현재 페이지(페이지 말풍선·reinit 때 갱신)
   let lastPromptPage = null; // { key, url, bodySent, mode } — 보낼 때의 페이지(webfetch 실패 제안 판단용)
@@ -550,6 +579,13 @@ I18N.ready.then(function() {
   }
 
   async function init() {
+    // 분리 화면 등록은 서버 연결과 분리해 먼저 실행한다(서버가 꺼져 있어도 출처 바·⤡·초안이 즉시 동작).
+    // "다시 연결"로 init()이 재호출되어도 중복 등록하지 않는다.
+    if (isDetachedView && !detachedRegistered) {
+      const ok = await registerDetachedViewOnce();
+      if (!ok) return;
+    }
+
     updateConnectionStatus('connecting');
     // 연결 전에는 저장된 작업 폴더만 표시하고 get-default-directory(wsl.exe 호출)는 생략한다.
     // WSL 콜드 부팅과 겹쳐 짧은 타임아웃(get-home-dir)으로 wsl.exe를 끊는 레이스를 막기 위함이다.
@@ -592,10 +628,494 @@ I18N.ready.then(function() {
     // 서버 연결에 실패한 상태에서 get-tab-session을 부르면 createSession이 ensureOpenCodeServer를
     // 즉시 한 번 더 돌려 Native Messaging 재시도를 중복 실행한다. 연결된 경우에만 탭 세션을 초기화한다.
     if (serverConnected) {
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (activeTab) await reinitForTab(activeTab, 'panel-init');
+      if (isDetachedView) {
+        await restoreDetachedSession();
+      } else {
+        let targetTab = null;
+        if (typeof initialPanelTabId === 'number') {
+          try { targetTab = await chrome.tabs.get(initialPanelTabId); } catch {}
+        }
+        if (!targetTab) {
+          const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          targetTab = activeTab || null;
+        }
+        if (targetTab) await reinitForTab(targetTab, 'panel-init');
+      }
+    }
+    updateViewModeButton();
+  }
+
+  function panelOptions(tabId) {
+    return {
+      tabId,
+      path: `sidepanel/sidepanel.html?panelTab=${tabId}`,
+      enabled: true
+    };
+  }
+
+  function syncDocumentTitle(title = detachedSourceTitle) {
+    if (!isDetachedView) return;
+    if (sourceClosed) {
+      document.title = `OpenCode · (${t('독립 세션')})`;
+    } else if (title) {
+      document.title = `OpenCode · ${title}`;
+    } else {
+      document.title = 'OpenCode';
     }
   }
+
+  function syncDetachedUrl() {
+    if (!isDetachedView) return;
+    try {
+      const next = new URLSearchParams();
+      next.set('mode', viewMode);
+      if (!sourceClosed && typeof currentTabId === 'number') next.set('sourceTabId', String(currentTabId));
+      if (currentSessionId) next.set('sessionId', currentSessionId);
+      if (currentBootId) next.set('boot', currentBootId);
+      history.replaceState(null, '', `${location.pathname}?${next.toString()}`);
+    } catch {}
+  }
+
+  function collectViewDraft() {
+    const text = messageInput.value || '';
+    const attachments = attachedFiles.slice();
+    const agentName = availableAgents[currentAgentIndex]?.name || null;
+    if (!text && attachments.length === 0 && !agentName) return null;
+    return { text, attachments, agentName };
+  }
+
+  function applyViewDraft(draft) {
+    if (!draft || typeof draft !== 'object') return;
+    if (typeof draft.text === 'string' && draft.text) {
+      messageInput.value = draft.text;
+      messageInput.dispatchEvent(new Event('input'));
+    }
+    if (Array.isArray(draft.attachments) && draft.attachments.length > 0) {
+      for (const path of draft.attachments) {
+        if (typeof path === 'string' && !attachedFiles.includes(path)) attachedFiles.push(path);
+      }
+      renderAttachments();
+    }
+    if (typeof draft.agentName === 'string' && draft.agentName) {
+      pendingDraftAgentName = draft.agentName;
+      applyPendingDraftAgent();
+    }
+    updateSendButtonState();
+  }
+
+  function applyPendingDraftAgent() {
+    if (!pendingDraftAgentName || !availableAgents.length) return;
+    const idx = availableAgents.findIndex((a) => a.name === pendingDraftAgentName);
+    if (idx >= 0) {
+      currentAgentIndex = idx;
+      updateAgentBar();
+      if (currentSessionId) {
+        sendMessageToBackground('set-agent', {
+          sessionId: currentSessionId,
+          agentName: availableAgents[idx].name
+        }).catch(() => {});
+      }
+    }
+    pendingDraftAgentName = null;
+  }
+
+  function hasUnsavedQuestionOrForm() {
+    if (pageBarPanel?.querySelector('.qa-form')) return true;
+    const activeCards = messagesContainer.querySelectorAll('.interaction-card:not(.resolved)');
+    for (const card of activeCards) {
+      if (card.querySelector('input:checked, .question-opt.selected')) return true;
+      for (const inp of card.querySelectorAll('input[type="text"], textarea')) {
+        if (inp.value && inp.value.trim()) return true;
+      }
+    }
+    return false;
+  }
+
+  async function ensureTransferAllowed() {
+    if (pendingQueue.some((q) => q.state === 'sending' || q.state === 'local')) {
+      showToast(t('메시지를 보내는 중입니다. 잠시 후 다시 시도하세요.'));
+      return false;
+    }
+    if (hasUnsavedQuestionOrForm()) {
+      const ok = await showConfirm(
+        t('작성 중인 답변·폼이 있습니다'),
+        t('화면을 옮기면 질문 카드에 입력한 답이나 열어 둔 빠른 실행 폼 내용이 사라집니다. 계속할까요?'),
+        { okText: t('계속 옮기기') }
+      );
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  function closeViewModeDropdown() {
+    if (!viewModeDropdown || viewModeDropdown.classList.contains('hidden')) return;
+    viewModeDropdown.classList.add('hidden');
+    viewModeBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  function updateViewModeButton() {
+    if (!viewModeBtn) return;
+    if (!isDetachedView) {
+      const busy = !currentSessionId || isServerTransitioning() || workingDirBusy;
+      viewModeBtn.innerHTML = EXPAND_ICON_SVG;
+      viewModeBtn.disabled = busy;
+      viewModeBtn.title = t('크게 보기');
+      viewModeBtn.setAttribute('aria-label', t('크게 보기'));
+      viewModeBtn.setAttribute('aria-haspopup', 'true');
+      if (busy) closeViewModeDropdown();
+    } else {
+      viewModeBtn.innerHTML = REDOCK_ICON_SVG;
+      // 서버가 꺼져 있어도 원본 탭이 살아 있으면 복귀(⤡)가 동작해야 한다.
+      const redockDisabled = sourceClosed || typeof currentTabId !== 'number' || workingDirBusy;
+      viewModeBtn.disabled = redockDisabled;
+      const label = sourceClosed
+        ? t('원본 탭이 닫혀 사이드패널로 돌아갈 수 없습니다')
+        : t('사이드패널로 돌아가기');
+      viewModeBtn.title = label;
+      viewModeBtn.setAttribute('aria-label', label);
+      viewModeBtn.setAttribute('aria-haspopup', 'false');
+      closeViewModeDropdown();
+    }
+  }
+
+  function renderViewModeDropdown() {
+    if (!viewModeDropdown) return;
+    viewModeDropdown.innerHTML = `
+      <button type="button" class="view-mode-item" data-detach-mode="tab" role="menuitem">
+        <span class="view-mode-item-icon">${TAB_MODE_ICON_SVG}</span>
+        <span class="view-mode-item-body">
+          <span class="view-mode-item-title">${escapeHtml(t('새 탭으로 열기'))}</span>
+          <span class="view-mode-item-desc">${escapeHtml(t('이 탭에 고정 · 전체 화면'))}</span>
+        </span>
+      </button>
+      <button type="button" class="view-mode-item" data-detach-mode="popup" role="menuitem">
+        <span class="view-mode-item-icon">${POPUP_MODE_ICON_SVG}</span>
+        <span class="view-mode-item-body">
+          <span class="view-mode-item-title">${escapeHtml(t('별도 창으로 분리'))}</span>
+          <span class="view-mode-item-desc">${escapeHtml(t('이 탭에 고정 · 나란히 보기'))}</span>
+        </span>
+      </button>
+    `;
+    viewModeDropdown.querySelectorAll('[data-detach-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.detachMode;
+        closeViewModeDropdown();
+        openDetachedView(mode);
+      });
+    });
+  }
+
+  async function openDetachedView(targetMode) {
+    if (!currentSessionId || isServerTransitioning() || workingDirBusy) return;
+    if (!(await ensureTransferAllowed())) return;
+    try {
+      const res = await sendMessageToBackground('detach-view', {
+        targetMode,
+        sourceTabId: sourceClosed ? null : currentTabId,
+        sessionId: currentSessionId,
+        sourceTitle: detachedSourceTitle || pageBarTitle?.textContent || '',
+        sourceUrl: currentPageUrl || '',
+        draft: collectViewDraft()
+      });
+      if (!res?.success) {
+        showToast(t('분리 보기 열기에 실패했습니다: {error}', { error: t(res?.error || 'unknown') }));
+        return;
+      }
+      // 이미 열린 분리 화면으로 포커스만 이동한 경우 초안을 버리지 않도록 패널을 닫지 않는다.
+      if (res.focusedExisting) return;
+      if (!isDetachedView) window.close();
+    } catch (e) {
+      showToast(t('분리 보기 열기에 실패했습니다: {error}', { error: t(e.message) }));
+    }
+  }
+
+  async function redockToSidePanel() {
+    if (!isDetachedView || sourceClosed || typeof currentTabId !== 'number') return;
+    if (!(await ensureTransferAllowed())) return;
+    const targetTabId = currentTabId;
+    const draft = collectViewDraft();
+
+    // ① 먼저 redock-commit 전송(await 없음 — activeTabs 선채움 + User Gesture 유지)
+    // ② 동기 setOptions(panelOptions)
+    // ③ 동기 sidePanel.open({ tabId })
+    const commitPromise = sendMessageToBackground('redock-commit', { draft });
+    let openPromise;
+    try {
+      chrome.sidePanel.setOptions(panelOptions(targetTabId)).catch(() => {});
+      openPromise = chrome.sidePanel.open({ tabId: targetTabId });
+    } catch (e) {
+      openPromise = Promise.reject(e);
+    }
+
+    const [c, o] = await Promise.allSettled([commitPromise, openPromise]);
+    const commitOk = c.status === 'fulfilled' && c.value?.success === true;
+    const openOk = o.status === 'fulfilled';
+
+    if (commitOk && openOk) {
+      try {
+        const tab = await chrome.tabs.get(targetTabId);
+        await chrome.tabs.update(targetTabId, { active: true });
+        if (typeof tab?.windowId === 'number' && chrome.windows?.update) {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+      } catch {}
+      window.close();
+      return;
+    }
+
+    if (commitOk && !openOk) {
+      // 커밋 성공 + 열기 실패 → 롤백 후 분리 화면을 유지하고 안내 + 이동 버튼 제공
+      await sendMessageToBackground('redock-rollback', {}).catch(() => {});
+      const moveAndClose = await showConfirm(
+        t('사이드패널 복귀 실패'),
+        t('브라우저 정책으로 별도 창에서 사이드패널을 직접 열 수 없습니다. 원래 탭으로 이동한 뒤 확장 아이콘을 눌러 사이드패널을 열어 주세요.'),
+        { okText: t('원본 탭으로 이동 후 이 창 닫기'), cancelText: t('닫기') }
+      );
+      if (moveAndClose) {
+        await sendMessageToBackground('redock-commit', { draft: collectViewDraft() }).catch(() => {});
+        try {
+          const tab = await chrome.tabs.get(targetTabId);
+          await chrome.tabs.update(targetTabId, { active: true });
+          if (typeof tab?.windowId === 'number' && chrome.windows?.update) {
+            await chrome.windows.update(tab.windowId, { focused: true });
+          }
+        } catch {}
+        window.close();
+      }
+      return;
+    }
+
+    if (!commitOk && openOk) {
+      // 커밋 실패 + 열기 성공 → 원본 패널을 닫고 분리 화면 유지 + 오류 안내
+      chrome.sidePanel?.setOptions({ tabId: targetTabId, enabled: false }).catch(() => {});
+    }
+    const errMsg = (c.status === 'rejected' ? c.reason?.message : c.value?.error) || 'unknown';
+    showToast(t('복귀 처리에 실패했습니다: {error}', { error: t(errMsg) }));
+  }
+
+  async function registerDetachedViewOnce() {
+    let reg;
+    try {
+      reg = await sendMessageToBackground('register-detached-view', {
+        mode: viewMode,
+        sourceTabId: initialSourceTabId,
+        sessionId: initialSessionIdParam,
+        boot: initialBootIdParam
+      });
+    } catch (e) {
+      console.error('register-detached-view 실패:', e);
+      return false;
+    }
+
+    if (reg?.duplicate) {
+      await sendMessageToBackground('focus-detached-view', { viewTabId: reg.existingViewTabId }).catch(() => {});
+      window.close();
+      return false;
+    }
+    if (!reg?.success || !reg.entry) return false;
+
+    detachedRegistered = true;
+    selfViewTabId = reg.viewTabId;
+    if (reg.bootId) currentBootId = reg.bootId;
+    const entry = reg.entry;
+    sourceClosed = Boolean(entry.sourceClosed);
+    currentTabId = sourceClosed ? null : entry.sourceTabId;
+    currentSessionId = entry.sessionId || null;
+    detachedSourceTitle = entry.sourceTitle || '';
+    syncDetachedUrl();
+    setPageBar(entry.sourceTitle || '', entry.sourceUrl || '', { expand: false });
+    if (reg.draft) applyViewDraft(reg.draft);
+    updateViewModeButton();
+    return true;
+  }
+
+  async function restoreDetachedSession() {
+    lastPromptPage = null;
+    pageReadOffer = null;
+    resetHudContext();
+    setLoadingState(false);
+    pendingQueue = [];
+    clearStaleTranscript();
+
+    const myRestore = beginStreamRestore();
+    try {
+      const ensured = await sendMessageToBackground('ensure-detached-session', {});
+      if (ensured?.success) {
+        currentSessionId = ensured.sessionId || currentSessionId;
+        syncDetachedUrl();
+        if (ensured.status === 'recreated') {
+          if (!sourceClosed && detachedSourceTitle) addPageContextMessage(detachedSourceTitle, currentPageUrl);
+          addBotMessage(t('이전 세션을 서버에서 찾을 수 없어 새 세션을 시작했습니다.'));
+        } else if (ensured.status === 'unknown') {
+          addErrorMessage(t('서버와 통신하지 못해 세션 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.'));
+        } else if (currentSessionId) {
+          await loadAndRenderHistory(currentSessionId, { id: currentTabId, title: detachedSourceTitle });
+          if (currentSessionId === ensured.sessionId) {
+            await restorePendingInteractions(currentSessionId);
+          }
+        }
+      }
+    } catch (e) {
+      console.error('분리 화면 세션 복원 실패:', e);
+    }
+    endStreamRestore(myRestore);
+
+    applyPendingDraftAgent();
+    await refreshWorkingDirectory();
+    refreshHud();
+    updateDetachedContextStatus();
+    updateSendButtonState();
+    updateViewModeButton();
+    if (!sourceClosed && typeof currentTabId === 'number') {
+      await consumePendingContextText(currentTabId);
+    }
+  }
+
+  let contextStatusReqSeq = 0;
+  async function updateDetachedContextStatus() {
+    if (!isDetachedView || !pageBarContextStatus) return;
+    const seq = ++contextStatusReqSeq;
+    pageBarContextStatus.classList.remove('hidden', 'full', 'warn');
+    pageBarContextStatus.title = t('메시지를 보낼 때 이 원본 탭의 정보를 함께 보냅니다. ⚙ 설정에서 바꿀 수 있습니다.');
+
+    if (sourceClosed) {
+      pageBarContextStatus.textContent = t('페이지 정보 안 보냄');
+      return;
+    }
+
+    let globalMode = 'basic';
+    try {
+      const stored = await chrome.storage.local.get('pageContext');
+      globalMode = stored?.pageContext || 'basic';
+    } catch {}
+    let sessionMode = null;
+    if (currentSessionId) {
+      try {
+        const res = await sendMessageToBackground('get-session-page-context', { sessionId: currentSessionId });
+        sessionMode = res?.mode || null;
+      } catch {}
+    }
+    if (seq !== contextStatusReqSeq) return;
+
+    const effectiveFull = sessionMode === 'full' || globalMode === 'full';
+    if (effectiveFull) {
+      let hasPerm = false;
+      const origin = urlOriginOf(currentPageUrl);
+      if (origin && chrome.permissions?.contains) {
+        try {
+          hasPerm = await chrome.permissions.contains({ origins: [`${origin}/*`] });
+        } catch {}
+      }
+      if (seq !== contextStatusReqSeq) return;
+      if (hasPerm) {
+        pageBarContextStatus.textContent = `📄 ${t('본문 포함')}`;
+        pageBarContextStatus.classList.add('full');
+      } else {
+        pageBarContextStatus.textContent = t('제목·URL (본문 권한 없음)');
+        pageBarContextStatus.classList.add('warn');
+      }
+      return;
+    }
+    if (globalMode === 'off') {
+      pageBarContextStatus.textContent = t('페이지 정보 안 보냄');
+      return;
+    }
+    pageBarContextStatus.textContent = t('제목·URL');
+  }
+
+  function renderDetachedSourceControls(title, url) {
+    if (!isDetachedView) return;
+    pageBar.classList.add('detached-source-bar');
+    pageBar.classList.toggle('source-closed', sourceClosed);
+    pageBar.classList.remove('hidden');
+    pageBarIcon.innerHTML = sourceClosed ? BROKEN_LINK_ICON_SVG : LINK_ICON_SVG;
+
+    const displayTitle = title || detachedSourceTitle || (url ? pageHostOf(url) || url : t('새 탭'));
+    if (sourceClosed) {
+      pageBarTitle.textContent = detachedSourceTitle
+        ? t('원본 탭 닫힘 · {title}', { title: detachedSourceTitle })
+        : t('원본 탭 닫힘');
+      pageBarTitle.title = pageBarTitle.textContent;
+      pageBarUrl.textContent = '';
+      pageBarUrl.title = '';
+      sourceTabBtn?.classList.add('hidden');
+    } else {
+      detachedSourceTitle = title || detachedSourceTitle;
+      pageBarTitle.textContent = displayTitle;
+      pageBarTitle.title = displayTitle;
+      const hostPath = url ? url.replace(/^https?:\/\//, '') : '';
+      pageBarUrl.textContent = hostPath;
+      pageBarUrl.title = url || '';
+      if (sourceTabBtn) {
+        sourceTabBtn.classList.remove('hidden');
+        sourceTabBtn.textContent = `${t('원본 탭')} ↗`;
+        sourceTabBtn.title = t('원본 탭으로 이동');
+      }
+    }
+    syncDocumentTitle(displayTitle);
+    updateDetachedContextStatus();
+  }
+
+  function promptTabPayload({ skipPageContext = false } = {}) {
+    if (sourceClosed) return { tabId: null, skipPageContext: true };
+    return {
+      ...(typeof currentTabId === 'number' && { tabId: currentTabId }),
+      ...(skipPageContext && { skipPageContext: true })
+    };
+  }
+
+  // 다른 화면에서 모델·페이지 컨텍스트가 바뀌었을 때 즉시 표시를 동기화한다(§5.2, §5.4).
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.selectedModel?.newValue) {
+      const next = changes.selectedModel.newValue;
+      const providerId = next.providerID || next.providerId;
+      const modelId = next.modelID || next.modelName;
+      if (providerId && modelId && lookupModel(providerId, modelId)) {
+        selectedModel = { providerId, modelName: modelId };
+        updateModelButton();
+        renderHud();
+      }
+    }
+    if (changes.pageContext && isDetachedView) {
+      updateDetachedContextStatus();
+    }
+  });
+  chrome.permissions?.onAdded?.addListener(() => { if (isDetachedView) updateDetachedContextStatus(); });
+  chrome.permissions?.onRemoved?.addListener(() => { if (isDetachedView) updateDetachedContextStatus(); });
+
+  viewModeBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (viewModeBtn.disabled) return;
+    if (isDetachedView) {
+      redockToSidePanel();
+      return;
+    }
+    if (viewModeDropdown.classList.contains('hidden')) {
+      mcpDropdown.classList.add('hidden');
+      settingsDropdown.classList.add('hidden');
+      closeModelDropdown();
+      closeFolderDropdown();
+      renderViewModeDropdown();
+      viewModeDropdown.classList.remove('hidden');
+      viewModeBtn.setAttribute('aria-expanded', 'true');
+    } else {
+      closeViewModeDropdown();
+    }
+  });
+
+  sourceTabBtn?.addEventListener('click', async () => {
+    if (sourceClosed || typeof currentTabId !== 'number') return;
+    const res = await sendMessageToBackground('focus-source-tab', {}).catch(() => ({ closed: true }));
+    if (res?.closed) {
+      sourceClosed = true;
+      currentTabId = null;
+      syncDetachedUrl();
+      setPageBar(detachedSourceTitle, '', { expand: false });
+      updateViewModeButton();
+      showToast(t('원본 탭으로 이동할 수 없습니다. 탭이 이미 닫혔습니다.'));
+    }
+  });
 
   async function loadWorkingDirectory({ allowDefaultProbe = true } = {}) {
     try {
@@ -696,6 +1216,7 @@ I18N.ready.then(function() {
       messageInput.placeholder = isLoading ? t('응답 중 — 입력하면 대기 메시지로 보냅니다') : t('메시지를 입력하세요...');
       updateSendButtonState();
     }
+    updateViewModeButton();
   }
 
   // pickDirectory: 바꿀 폴더를 돌려주는 함수({directory, warning} 또는 null = 취소).
@@ -717,13 +1238,13 @@ I18N.ready.then(function() {
         if (!ok) return null;
         await cancelMessage();
       }
-      const tabId = currentTabId;
+      const tabId = sourceClosed ? null : currentTabId;
       setWorkingDirChanging(true);
       locked = true;
       const result = await sendMessageToBackground('set-working-directory', { directory: picked.directory, tabId, sessionId: currentSessionId });
       if (result?.success === false) throw new Error(workingDirError(result));
       // 그 사이 다른 탭으로 바뀌었으면 화면은 건드리지 않는다(새 세션은 background가 그 탭에 연결해 두었다)
-      if (tabId === currentTabId) applyWorkingDirSessionReset(result);
+      if (tabId === (sourceClosed ? null : currentTabId)) applyWorkingDirSessionReset(result);
       if (picked.warning) addErrorMessage(t(picked.warning));
       return result;
     } finally {
@@ -766,6 +1287,8 @@ I18N.ready.then(function() {
   function applyWorkingDirSessionReset(result) {
     if (!result?.newSessionId) return;
     currentSessionId = result.newSessionId;
+    syncDetachedUrl();
+    updateViewModeButton();
     resetHudContext();
     refreshHud();
     messagesContainer.innerHTML = '';
@@ -952,8 +1475,10 @@ I18N.ready.then(function() {
       messagesContainer.innerHTML = '';
       resetScrollFollow();
       setPageBarMode('expanded');
-      const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: currentTabId });
+      const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: sourceClosed ? null : currentTabId });
       currentSessionId = result.success ? result.sessionId : null;
+      syncDetachedUrl();
+      updateViewModeButton();
       resetHudContext();
       refreshHud();
       await refreshWorkingDirectory();
@@ -1084,8 +1609,17 @@ I18N.ready.then(function() {
       // 이미 currentTabId를 갈아끼웠다면) 이 결과는 폐기한다. isNew 분기는
       // await 없이 동기 렌더되므로 reinitToken만으로는 이 레이스를 못 막는다.
       if (tab.id !== currentTabId) return;
+      if (result.detached) {
+        // 2차 방어선: 이미 살아있는 분리 화면이 있으면 그쪽으로 포커스하고 중복 Side Panel을 닫는다.
+        await sendMessageToBackground('focus-detached-view', {
+          viewTabId: result.detached.viewTabId
+        }).catch(() => {});
+        window.close();
+        return;
+      }
       if (result.success) {
         currentSessionId = result.sessionId;
+        if (result.draft) applyViewDraft(result.draft);
         if (result.isNew) {
           if (tab.title) addPageContextMessage(tab.title, tab.url);
         } else {
@@ -1108,18 +1642,25 @@ I18N.ready.then(function() {
 
     // 세션 준비 완료 후 입력 내용이 있으면 전송 버튼 활성화
     updateSendButtonState();
+    updateViewModeButton();
 
     await consumePendingContextText(tab.id);
   }
 
-  // 우클릭 "OpenCode로 보내기"로 저장된 선택 텍스트를 입력창에 넣는다(그 탭을 보여주는 패널만).
+  // 우클릭 "OpenCode로 보내기"로 저장된 선택 텍스트를 입력창에 넣는다(그 탭을 보여주는 패널/분리 뷰만).
   async function consumePendingContextText(tabId) {
     try {
       const { pendingContextText } = await chrome.storage.local.get('pendingContextText');
-      if (pendingContextText?.tabId !== tabId || !pendingContextText?.text) return;
-      if (tabId !== currentTabId) return;
+      if (!pendingContextText?.text) return;
+      const matchesTab = pendingContextText.tabId === tabId
+        && (tabId === currentTabId || (isDetachedView && tabId === selfViewTabId));
+      if (!matchesTab) return;
       await chrome.storage.local.remove('pendingContextText');
-      messageInput.value = pendingContextText.text;
+      if (isDetachedView && messageInput.value.trim()) {
+        messageInput.value = `${messageInput.value}\n${pendingContextText.text}`;
+      } else {
+        messageInput.value = pendingContextText.text;
+      }
       messageInput.dispatchEvent(new Event('input'));
 
       const focusInput = () => {
@@ -1135,8 +1676,9 @@ I18N.ready.then(function() {
     }
   }
 
-  // 탭 전환 시 — 다른 탭이고 해당 탭에 세션이 있을 때만 갱신
+  // 탭 전환 시 — Side Panel 모드에서만 동작(새 탭은 고정, 팝업은 background의 popup-tab-candidate로 처리)
   chrome.tabs.onActivated.addListener(async (activeInfo) => {
+    if (isDetachedView) return;
     if (activeInfo.tabId === currentTabId) return; // 같은 탭, 무시
     // 패널 문서는 탭마다 따로 살아 있을 수 있다. 다른 탭으로 가면 이 패널은 숨은 채 남는데,
     // 그래도 이 이벤트를 받아 새 탭의 세션으로 바뀌면 원래 탭으로 돌아왔을 때 엉뚱한 대화가 보인다.
@@ -1156,9 +1698,10 @@ I18N.ready.then(function() {
     } catch (e) {}
   });
 
-  // background의 action.onClicked에서 전송 — 새 탭에서 아이콘 클릭 시
+  // background의 action.onClicked / 분리 뷰 이벤트 수신
   chrome.runtime.onMessage.addListener((message) => {
     if (message.action === 'reinit-for-tab') {
+      if (isDetachedView) return;
       // 탭마다 패널 문서가 따로 살아 있을 수 있다(Tab C의 패널은 Tab A로 가도 숨은 채 남는다).
       // 숨은 패널이 이 메시지를 처리하면 다른 탭의 세션으로 바뀌고 선택 텍스트까지 가져가므로 무시한다.
       // 새로 열린 패널은 panel-init에서 같은 일을 하므로 이 메시지를 놓쳐도 된다.
@@ -1173,8 +1716,18 @@ I18N.ready.then(function() {
         reinitForTab(tab, 'reinit-for-tab-message');
       });
     } else if (message.action === 'page-changed') {
-      if (message.tabId !== currentTabId) return; // 현재 보고 있는 탭이 아니면 무시
+      if (sourceClosed || message.tabId !== currentTabId) return; // 현재 보고 있는 탭이 아니면 무시
       addPageChangedMessage(message.title, message.url);
+    } else if (message.action === 'source-tab-closed') {
+      if (!isDetachedView || message.targetViewTabId !== selfViewTabId) return;
+      sourceClosed = true;
+      currentTabId = null;
+      syncDetachedUrl();
+      setPageBar(detachedSourceTitle, '', { expand: false });
+      updateViewModeButton();
+    } else if (message.action === 'consume-context-text') {
+      if (!isDetachedView || message.targetViewTabId !== selfViewTabId) return;
+      consumePendingContextText(message.tabId);
     }
   });
 
@@ -1715,24 +2268,28 @@ mindmap
   let quickActionLimits = { label: 30, prompt: 20000 }; // get-quick-actions의 limits로 갱신
 
   function setPageBar(title, url, { expand = null, flash = false } = {}) {
-    currentPageUrl = url || '';
-    if (!title && !url) {
+    currentPageUrl = sourceClosed ? '' : (url || '');
+    if (!isDetachedView && !title && !url) {
       pageBar.classList.add('hidden');
       return;
     }
-    const web = !!pageHostOf(url);
+    const web = !sourceClosed && !!pageHostOf(url);
     pageBar.classList.remove('hidden');
-    pageBarIcon.textContent = web ? '📄' : '🌐';
-    pageBarTitle.textContent = title || url;
-    pageBarTitle.title = title || '';
-    pageBarUrl.textContent = web ? url.replace(/^https?:\/\//, '') : '';
-    pageBarUrl.title = url || '';
+    if (isDetachedView) {
+      renderDetachedSourceControls(title, url);
+    } else {
+      pageBarIcon.textContent = web ? '📄' : '🌐';
+      pageBarTitle.textContent = title || url;
+      pageBarTitle.title = title || '';
+      pageBarUrl.textContent = web ? url.replace(/^https?:\/\//, '') : '';
+      pageBarUrl.title = url || '';
+    }
     if (expand !== null) pageBarMode = expand ? 'expanded' : 'collapsed';
     else if (pageBarMode === 'overlay' && !pageBarPanel.querySelector('.qa-form')) pageBarMode = 'collapsed';
     clearTimeout(pageBarFlashTimer);
     pageBarNew.classList.add('hidden');
     pageBar.classList.remove('flash');
-    if (flash && pageBarMode === 'collapsed') {
+    if (flash && pageBarMode === 'collapsed' && !sourceClosed) {
       pageBarNew.classList.remove('hidden');
       pageBar.classList.add('flash');
       pageBarFlashTimer = setTimeout(() => {
@@ -1841,6 +2398,10 @@ mindmap
   }
 
   function refreshAllQuickActionRows() {
+    if (isDetachedView) {
+      renderDetachedSourceControls(detachedSourceTitle, currentPageUrl);
+    }
+    updateViewModeButton();
     renderPageBar(); // 언어 전환 시 토글 문구
     refreshQuickActionRow(quickActionsRow);
   }
@@ -1932,6 +2493,14 @@ mindmap
   async function stillOnIssue(target) {
     if (!sameSession(target)) return false;
     try {
+      if (isDetachedView) {
+        if (sourceClosed || typeof target.tabId !== 'number') return false;
+        const src = await chrome.tabs.get(target.tabId);
+        return src?.id === target.tabId
+          && urlOriginOf(src.url) === target.origin
+          && JiraUI.issueKeyOf(src.url) === JiraUI.issueKeyOf(target.url)
+          && sameSession(target);
+      }
       const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
       return active?.id === target.tabId
         && urlOriginOf(active.url) === target.origin
@@ -2059,6 +2628,10 @@ mindmap
 
   // ↻: 같은 항목을 다시 읽어 바꾼다. 실패하면 있던 카드를 그대로 둔다(AI로 보내지 않는다).
   function refreshJiraCard(card, entry, button) {
+    if (sourceClosed) {
+      showToast(t('원본 탭이 닫혀 페이지를 다시 읽을 수 없습니다.'));
+      return;
+    }
     const tabId = currentTabId;
     const sessionId = currentSessionId;
     const url = currentPageUrl;
@@ -2198,6 +2771,11 @@ mindmap
       ? t('서버에서 이 페이지를 가져오지 못했습니다. 브라우저에서 읽은 본문을 바탕으로 다시 답해 주세요.')
       : t('서버가 가져온 내용 대신 브라우저에서 읽은 본문을 바탕으로 다시 답해 주세요.');
     const stillSamePage = () => {
+      if (sourceClosed) {
+        showToast(t('원본 탭이 닫혀 페이지를 다시 읽을 수 없습니다.'));
+        card.remove();
+        return false;
+      }
       if (pageKeyOf(currentPageUrl) === pageKeyOf(offer.url)) return true;
       showToast(t('페이지가 바뀌어 이 페이지를 다시 읽을 수 없습니다.'));
       card.remove();
@@ -2227,6 +2805,7 @@ mindmap
           try {
             await sendMessageToBackground('set-session-page-context', { sessionId: currentSessionId, mode: 'full' });
             showToast(t('이 세션은 메시지를 보낼 때마다 페이지 본문을 함께 보냅니다.'));
+            if (isDetachedView) updateDetachedContextStatus();
           } catch (e) {
             showToast(t(e.message));
           }
@@ -2799,8 +3378,18 @@ mindmap
       if (sid !== currentSessionId) return; // 그 사이 세션이 바뀜
       availableAgents = res.agents || [];
       if (availableAgents.length > 0) {
-        const idx = prevName ? availableAgents.findIndex(a => a.name === prevName) : -1;
+        const want = pendingDraftAgentName || prevName;
+        const idx = want ? availableAgents.findIndex(a => a.name === want) : -1;
         currentAgentIndex = idx >= 0 ? idx : 0;
+        if (pendingDraftAgentName && idx >= 0) {
+          pendingDraftAgentName = null;
+          if (currentSessionId) {
+            sendMessageToBackground('set-agent', {
+              sessionId: currentSessionId,
+              agentName: availableAgents[idx].name
+            }).catch(() => {});
+          }
+        }
       } else {
         currentAgentIndex = -1;
       }
@@ -2900,9 +3489,28 @@ mindmap
       btn.addEventListener('click', async () => {
         if (isCurrent || isLoading) return;
         try {
-          const sw = await sendMessageToBackground('switch-session', { sessionId: s.id, tabId: currentTabId });
+          const sw = await sendMessageToBackground('switch-session', {
+            sessionId: s.id,
+            tabId: sourceClosed ? null : currentTabId
+          });
+          if (sw?.conflict) {
+            const go = await showConfirm(
+              t('이 세션은 이미 다른 화면에 열려 있습니다.'),
+              t('이 세션이 다른 화면에 이미 열려 있습니다. 해당 화면으로 이동할까요?'),
+              { okText: t('열려 있는 화면으로 이동') }
+            );
+            if (go) {
+              await sendMessageToBackground('focus-detached-view', {
+                viewTabId: sw.conflict.viewTabId
+              }).catch(() => {});
+            }
+            return;
+          }
           if (!sw?.success) throw new Error(sw?.error || 'switch failed');
           currentSessionId = s.id;
+          syncDetachedUrl();
+          updateViewModeButton();
+          if (isDetachedView) updateDetachedContextStatus();
           resetHudContext();
           messageDiv.remove();
           refreshWorkingDirectory(); // 불러온 세션의 원래 폴더
@@ -2990,9 +3598,12 @@ mindmap
       setPageBarMode('expanded');
       try {
         // tabId를 넘겨야 이 탭이 새 세션에 연결된다(안 넘기면 탭 전환 후 이전 세션으로 돌아갔다)
-        const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: currentTabId });
+        const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: sourceClosed ? null : currentTabId });
         if (result.success) currentSessionId = result.sessionId;
         else currentSessionId = null;
+        syncDetachedUrl();
+        updateViewModeButton();
+        if (isDetachedView) updateDetachedContextStatus();
         await refreshWorkingDirectory();
       } catch {
         currentSessionId = null;
@@ -3009,8 +3620,11 @@ mindmap
       resetScrollFollow();
       setPageBarMode('expanded');
       try {
-        const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: currentTabId });
+        const result = await sendMessageToBackground('create-session', { title: 'Chrome Extension Chat', tabId: sourceClosed ? null : currentTabId });
         currentSessionId = result.success ? result.sessionId : null;
+        syncDetachedUrl();
+        updateViewModeButton();
+        if (isDetachedView) updateDetachedContextStatus();
         resetHudContext();
         refreshHud();
         await refreshWorkingDirectory(); // 새 세션은 마지막으로 고른 폴더로 시작한다
@@ -3065,7 +3679,7 @@ mindmap
       setLoadingState(true);
       addTypingIndicator();
       try {
-        await sendMessageToBackground('send-message', { sessionId: currentSessionId, message: promptText });
+        await sendMessageToBackground('send-message', { sessionId: currentSessionId, message: promptText, ...promptTabPayload() });
       } catch (error) {
         removeTypingIndicator();
         addErrorMessage(t('커맨드 실행 실패: {error}', { error: t(error.message) }));
@@ -3078,7 +3692,7 @@ mindmap
     setLoadingState(true);
     addTypingIndicator();
     try {
-      await sendMessageToBackground('send-message', { sessionId: currentSessionId, message: input });
+      await sendMessageToBackground('send-message', { sessionId: currentSessionId, message: input, ...promptTabPayload() });
     } catch (error) {
       removeTypingIndicator();
       addErrorMessage(t('메시지 전송에 실패했습니다.'));
@@ -3148,7 +3762,12 @@ mindmap
       try { await cancelMessage(); } catch {}
     }
     try {
-      await sendMessageToBackground('exit-panel', { tabId: currentTabId, sessionId: currentSessionId });
+      await sendMessageToBackground('exit-panel', {
+        tabId: sourceClosed ? null : currentTabId,
+        sessionId: currentSessionId,
+        viewMode,
+        ...(selfViewTabId != null && { viewTabId: selfViewTabId })
+      });
     } catch (e) {
       console.warn('exit-panel 실패:', e.message);
     }
@@ -3177,8 +3796,8 @@ mindmap
       const res = await sendMessageToBackground('send-message', {
         sessionId: currentSessionId,
         message: payload,
-        ...(readPage && { readPage: true }),
-        ...(skipPageContext && { skipPageContext: true }),
+        ...promptTabPayload({ skipPageContext }),
+        ...(readPage && !sourceClosed && { readPage: true }),
         ...(pageContentOverride && { pageContentOverride })
       });
       notePromptPage(res.pageRead);
@@ -3240,8 +3859,8 @@ mindmap
       const res = await sendMessageToBackground('queue-message', {
         sessionId: currentSessionId,
         message: entry.payload,
-        ...(entry.readPage && { readPage: true }),
-        ...(entry.skipPageContext && { skipPageContext: true }),
+        ...promptTabPayload({ skipPageContext: entry.skipPageContext }),
+        ...(entry.readPage && !sourceClosed && { readPage: true }),
         ...(entry.pageContentOverride && { pageContentOverride: entry.pageContentOverride })
       });
       if (!pendingQueue.includes(entry)) return; // 그 사이 응답이 중단·완료돼 정리됨
@@ -3468,7 +4087,9 @@ mindmap
     if (isConnecting) {
       mcpDropdown.classList.add('hidden');
       settingsDropdown.classList.add('hidden');
+      closeViewModeDropdown();
     }
+    updateViewModeButton();
     connectingIndicator.classList.add('hidden');
     connectingSpinner.classList.remove('hidden');
     retryBtn.classList.add('hidden');
@@ -4169,6 +4790,13 @@ mindmap
     const tip = (text) => `<span class="settings-info" title="${escapeHtml(text)}" aria-label="${escapeHtml(text)}">ⓘ</span>`;
 
     settingsDropdown.innerHTML = `
+      ${isDetachedView ? `
+      <div class="settings-section">
+        <div class="settings-row">
+          <span class="settings-title">${t('보기 전환')}</span>
+          <button type="button" id="switch-detached-mode-btn" class="settings-btn">${viewMode === 'tab' ? t('별도 창으로 전환') : t('새 탭으로 전환')}</button>
+        </div>
+      </div>` : ''}
       <div class="settings-section">
         <label class="settings-row">
           <span class="settings-title">${t('언어 / Language')}</span>
@@ -4178,7 +4806,7 @@ mindmap
           </select>
         </label>
         <label class="settings-row">
-          <span class="settings-title">${t('페이지 컨텍스트')} ${tip(t('메시지를 보낼 때 현재 탭 정보를 함께 보냅니다. 이 정보는 OpenCode를 거쳐 설정한 AI 제공자에게 전달됩니다.'))}</span>
+          <span class="settings-title">${t('페이지 컨텍스트')} ${tip(t('메시지를 보낼 때 현재 탭(또는 분리 화면 상단에 표시된 원본 탭) 정보를 함께 보냅니다. 이 정보는 OpenCode를 거쳐 설정한 AI 제공자에게 전달됩니다.'))}</span>
           <select id="page-context-select" class="settings-select">
             <option value="off"${pageContextMode === 'off' ? ' selected' : ''}>${t('보내지 않음')}</option>
             <option value="basic"${pageContextMode === 'basic' ? ' selected' : ''}>${t('제목·URL')}</option>
@@ -4297,6 +4925,11 @@ mindmap
       });
     });
 
+    document.getElementById('switch-detached-mode-btn')?.addEventListener('click', () => {
+      settingsDropdown.classList.add('hidden');
+      openDetachedView(viewMode === 'tab' ? 'popup' : 'tab');
+    });
+
     document.getElementById('proxy-details')?.addEventListener('toggle', (e) => { proxyOpen = e.target.open; });
     document.getElementById('backup-details')?.addEventListener('toggle', (e) => { backupOpen = e.target.open; });
     refreshAppliedProxyLine();
@@ -4336,7 +4969,7 @@ mindmap
     document.getElementById('update-apply-btn')?.addEventListener('click', async () => {
       const ok = await showConfirm(
         t('업데이트 적용'),
-        t('확장이 v{version}으로 다시 로드됩니다.\n진행 중인 응답은 중단됩니다.', { version: pendingUpdate.version }),
+        t('확장이 v{version}으로 다시 로드됩니다.\n진행 중인 응답은 중단되고, 열려 있는 분리 화면(새 탭·팝업)도 함께 닫힙니다.\n대화는 /sessions로 이어갈 수 있습니다.', { version: pendingUpdate.version }),
         { okText: t('지금 적용'), cancelText: t('나중에') }
       );
       if (!ok) return;
@@ -4456,6 +5089,7 @@ mindmap
     e.stopPropagation();
     if (settingsDropdown.classList.contains('hidden')) {
       mcpDropdown.classList.add('hidden');
+      closeViewModeDropdown();
       if (!restartBusy) mcpActionStatus = null;
       settingsDropdown.classList.remove('hidden');
       // 저장된 값을 읽는 동안에는 입력칸을 보여주지 않아(=입력 불가) 입력이 덮어써지는 일을 막는다.
@@ -4473,6 +5107,7 @@ mindmap
     e.stopPropagation();
     if (mcpDropdown.classList.contains('hidden')) {
       settingsDropdown.classList.add('hidden');
+      closeViewModeDropdown();
       if (!restartBusy) mcpActionStatus = null; // 지난 재시작 결과 문구는 열 때 지운다
       renderMcpDropdown();
       mcpDropdown.classList.remove('hidden');
@@ -4486,6 +5121,10 @@ mindmap
   });
 
   document.addEventListener('click', (e) => {
+    if (!viewModeDropdown.classList.contains('hidden') &&
+        !viewModeBtn.contains(e.target) && !viewModeDropdown.contains(e.target)) {
+      closeViewModeDropdown();
+    }
     if (!mcpDropdown.classList.contains('hidden') &&
         !mcpBtn.contains(e.target) && !mcpDropdown.contains(e.target)) {
       mcpDropdown.classList.add('hidden');
@@ -4493,6 +5132,11 @@ mindmap
     if (!settingsDropdown.classList.contains('hidden') &&
         !settingsBtn.contains(e.target) && !settingsDropdown.contains(e.target)) {
       settingsDropdown.classList.add('hidden');
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && viewModeDropdown && !viewModeDropdown.classList.contains('hidden')) {
+      closeViewModeDropdown();
     }
   });
 
@@ -6208,6 +6852,8 @@ mindmap
     } else if (message.action === 'message-complete' && message.sessionId === currentSessionId) {
       if (message.newSessionId) {
         currentSessionId = message.newSessionId;
+        syncDetachedUrl();
+        updateViewModeButton();
         refreshWorkingDirectory();
       }
       setLoadingState(false);
