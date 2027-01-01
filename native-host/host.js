@@ -1036,12 +1036,593 @@ function readHostVersion() {
 /** 인스톨러가 config.private.json의 proxy 섹션만 남겨 둔 proxy.json. 없거나 비어 있으면 null. */
 function readInstalledProxy() {
   try {
-    const raw = fs.readFileSync(path.join(path.dirname(LOG_DIR), 'proxy.json'), 'utf8').replace(/^﻿/, '');
+    const raw = fs.readFileSync(path.join(path.dirname(LOG_DIR), 'proxy.json'), 'utf8').replace(/^\uFEFF/, '');
     const p = normalizeProxy(JSON.parse(raw));
     return p.http || p.https || p.noProxy ? p : null;
   } catch {
     return null;
   }
+}
+
+// ============================================
+// 읽기 전용 Git 조회 (git-check / git-status / git-log / git-commit-detail / git-diff)
+// - 모든 명령은 로컬 .git만 읽으며 원격 네트워크 통신이나 쓰기를 수행하지 않는다.
+// - 셸 문자열 조합 없이 spawnSync argv 배열만 사용한다.
+// ============================================
+
+const GIT_HASH_RE = /^[0-9a-f]{4,40}$/i;
+const GIT_DIFF_MAX_BYTES = 150000;
+const GIT_DIFF_MAX_LINES = 2000;
+const GIT_STATUS_MAX_FILES = 500;
+const GIT_COMMIT_MAX_FILES = 500;
+const GIT_TIMEOUT_MS = 15000;
+
+function isValidGitHash(hash) {
+  return typeof hash === 'string' && GIT_HASH_RE.test(hash);
+}
+
+function isSafeGitRef(ref) {
+  if (typeof ref !== 'string') return false;
+  if (!ref || ref.length > 256 || ref.startsWith('-')) return false;
+  if (/[\x00-\x1f\x7f\s~^:?*\[\\]/.test(ref)) return false;
+  if (ref.includes('..') || ref.includes('@{')) return false;
+  return true;
+}
+
+function isSafeGitPath(p) {
+  return typeof p === 'string' && p.length > 0 && p.length <= 4096 && !p.includes('\0');
+}
+
+function windowsKnownGitDirs(env = process.env) {
+  const pf = env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const localAppData = env.LOCALAPPDATA;
+  return [
+    path.win32.join(pf, 'Git', 'cmd'),
+    path.win32.join(pf86, 'Git', 'cmd'),
+    localAppData && path.win32.join(localAppData, 'Programs', 'Git', 'cmd'),
+  ].filter(Boolean);
+}
+
+let cachedWindowsGitSpec = null;
+
+function resolveWindowsGitExec() {
+  if (cachedWindowsGitSpec) return cachedWindowsGitSpec;
+  const which = require('which');
+  const inheritedPath = process.env.PATH || process.env.Path || '';
+  const foundInherited = inheritedPath ? which.sync('git', { path: inheritedPath, nothrow: true }) : null;
+  if (foundInherited) {
+    cachedWindowsGitSpec = { command: foundInherited, env: null };
+    return cachedWindowsGitSpec;
+  }
+  let freshPath = '';
+  try { freshPath = readRegistryPath(); } catch {}
+  const searchPath = mergeWindowsPath(freshPath, windowsKnownGitDirs(process.env).join(';'));
+  const found = searchPath ? which.sync('git', { path: searchPath, nothrow: true }) : null;
+  if (found) {
+    const merged = mergeWindowsPath(path.win32.dirname(found), freshPath, inheritedPath);
+    cachedWindowsGitSpec = { command: found, env: withWindowsPath(process.env, merged) };
+    return cachedWindowsGitSpec;
+  }
+  return { command: 'git', env: null };
+}
+
+/**
+ * 실행 환경(wsl | windows)과 플랫폼에 맞는 git spawn 스펙을 만든다.
+ * Windows에서 WSL 런타임이면 `wsl.exe --exec env ... git -C <dir>`로 셸 없이 실행한다.
+ */
+function buildGitSpawnSpec(dir, args, runtime = 'wsl', platform = process.platform) {
+  const useWsl = platform === 'win32' && runtime !== 'windows';
+  if (useWsl) {
+    return {
+      command: 'wsl.exe',
+      args: ['--exec', 'env', 'GIT_TERMINAL_PROMPT=0', 'LC_ALL=C', 'git', '-C', dir, ...args],
+      useWsl: true,
+      env: process.env
+    };
+  }
+  const baseEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  if (platform === 'win32') {
+    const resolved = resolveWindowsGitExec();
+    return {
+      command: resolved.command,
+      args: ['-C', dir, ...args],
+      useWsl: false,
+      env: resolved.env ? { ...resolved.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } : baseEnv
+    };
+  }
+  return {
+    command: 'git',
+    args: ['-C', dir, ...args],
+    useWsl: false,
+    env: baseEnv
+  };
+}
+
+function classifyGitError(stderr, stdout, errCode) {
+  const combined = `${stderr || ''}\n${stdout || ''}`;
+  if (errCode === 'ENOENT') {
+    return { errorCode: 'git-not-found', error: 'git이 설치되어 있지 않습니다' };
+  }
+  if (/dubious ownership|safe\.directory/i.test(combined)) {
+    const hintMatch = combined.match(/git config --global --add safe\.directory\s+[^\r\n]+/);
+    return {
+      errorCode: 'safe-directory',
+      error: 'Git 소유권(safe.directory) 설정이 필요합니다',
+      safeDirectoryHint: hintMatch ? hintMatch[0].trim() : null
+    };
+  }
+  if (/not a git repository/i.test(combined)) {
+    return { errorCode: 'not-git', error: 'Git 저장소가 아닙니다' };
+  }
+  if (/does not have any commits yet|bad default revision 'HEAD'|ambiguous argument 'HEAD'/i.test(combined)) {
+    return { errorCode: 'empty-repo', error: '아직 커밋이 없는 저장소입니다' };
+  }
+  return { errorCode: 'git-error', error: (stderr || stdout || 'Git 명령 실행 실패').trim().slice(0, 300) };
+}
+
+function runGit(dir, args, runtime = 'wsl', opts = {}) {
+  if (!isSafeGitPath(dir)) {
+    return { ok: false, status: -1, stdout: '', stderr: '유효하지 않은 작업 디렉터리입니다', stdoutBuf: Buffer.alloc(0), errorCode: 'invalid-dir' };
+  }
+  if (typeof opts.execGit === 'function') {
+    return opts.execGit(dir, args, runtime, opts);
+  }
+  const spec = buildGitSpawnSpec(dir, args, runtime, opts.platform || process.platform);
+  const res = spawnSync(spec.command, spec.args, {
+    env: spec.env,
+    encoding: 'buffer',
+    timeout: opts.timeout || GIT_TIMEOUT_MS,
+    maxBuffer: opts.maxBuffer || 4 * 1024 * 1024
+  });
+
+  if (res.error) {
+    const errCode = res.error.code || '';
+    const msg = res.error.message || 'git 실행 실패';
+    return { ok: false, status: -1, stdout: '', stderr: msg, stdoutBuf: Buffer.alloc(0), errCode };
+  }
+
+  const stdoutBuf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout || '', 'utf8');
+  const stderrBuf = Buffer.isBuffer(res.stderr) ? res.stderr : Buffer.from(res.stderr || '', 'utf8');
+
+  if (spec.useWsl && res.status === WSL_EXE_FAILURE) {
+    const msg = stdoutBuf.toString('utf16le').replace(/\0/g, '').trim() || 'wsl.exe 실행 오류';
+    return { ok: false, status: res.status, stdout: '', stderr: msg, stdoutBuf: Buffer.alloc(0), errCode: 'WSL_FAILURE' };
+  }
+
+  return {
+    ok: res.status === 0,
+    status: res.status,
+    stdout: stdoutBuf.toString('utf8'),
+    stderr: stderrBuf.toString('utf8'),
+    stdoutBuf,
+    errCode: null
+  };
+}
+
+function parseGitRefs(decorStr) {
+  if (!decorStr || !decorStr.trim()) return [];
+  const refs = [];
+  for (const rawPart of decorStr.split(',')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    if (part.startsWith('HEAD -> ')) {
+      const target = part.slice(8).trim().replace(/^refs\/heads\//, '');
+      refs.push({ type: 'branch', name: target, current: true });
+    } else if (part === 'HEAD') {
+      refs.push({ type: 'head', name: 'HEAD', current: true });
+    } else if (part.startsWith('tag: ')) {
+      const tagName = part.slice(5).trim().replace(/^refs\/tags\//, '');
+      refs.push({ type: 'tag', name: tagName, current: false });
+    } else if (part.startsWith('refs/remotes/')) {
+      refs.push({ type: 'remote', name: part.slice('refs/remotes/'.length), current: false });
+    } else if (part.startsWith('refs/heads/')) {
+      refs.push({ type: 'branch', name: part.slice('refs/heads/'.length), current: false });
+    } else if (part.startsWith('refs/tags/')) {
+      refs.push({ type: 'tag', name: part.slice('refs/tags/'.length), current: false });
+    } else if (/^(origin|upstream)\//.test(part)) {
+      refs.push({ type: 'remote', name: part, current: false });
+    } else {
+      refs.push({ type: 'branch', name: part, current: false });
+    }
+  }
+  return refs;
+}
+
+function parseGitLogOutput(stdout) {
+  if (!stdout) return [];
+  const commits = [];
+  const records = stdout.split('\x1e');
+  for (const rec of records) {
+    const cleaned = rec.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+    if (!cleaned) continue;
+    const fields = cleaned.split('\x1f');
+    if (fields.length < 8) continue;
+    const [hash, shortHash, parentStr, author, email, tsStr, decorStr, ...subjectParts] = fields;
+    if (!isValidGitHash(hash.trim())) continue;
+    commits.push({
+      hash: hash.trim(),
+      shortHash: shortHash.trim(),
+      parents: parentStr.trim() ? parentStr.trim().split(/\s+/).filter(Boolean) : [],
+      author: author || '',
+      email: email || '',
+      timestamp: parseInt(tsStr, 10) || 0,
+      refs: parseGitRefs(decorStr),
+      subject: subjectParts.join('\x1f').replace(/\r?\n/g, ' ')
+    });
+  }
+  return commits;
+}
+
+function splitFirstNSpaces(str, n) {
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < n; i++) {
+    const idx = str.indexOf(' ', start);
+    if (idx === -1) return null;
+    parts.push(str.slice(start, idx));
+    start = idx + 1;
+  }
+  parts.push(str.slice(start));
+  return parts;
+}
+
+function parseGitStatusPorcelainV2(stdout, maxEntries = GIT_STATUS_MAX_FILES) {
+  const out = {
+    branch: '',
+    oid: '',
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    staged: [],
+    unstaged: [],
+    untracked: [],
+    truncated: false
+  };
+  if (!stdout) return out;
+
+  const tokens = stdout.split('\0');
+  let count = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry) continue;
+
+    if (entry.startsWith('# ')) {
+      if (entry.startsWith('# branch.head ')) {
+        const h = entry.slice('# branch.head '.length).trim();
+        if (h === '(detached)') {
+          out.detached = true;
+        } else {
+          out.branch = h;
+        }
+      } else if (entry.startsWith('# branch.oid ')) {
+        const o = entry.slice('# branch.oid '.length).trim();
+        out.oid = o === '(initial)' ? '' : o;
+      } else if (entry.startsWith('# branch.ab ')) {
+        const m = entry.match(/\+(\d+)\s+-(\d+)/);
+        if (m) {
+          out.ahead = parseInt(m[1], 10) || 0;
+          out.behind = parseInt(m[2], 10) || 0;
+        }
+      }
+      continue;
+    }
+
+    if (entry.startsWith('1 ')) {
+      const parts = splitFirstNSpaces(entry, 8);
+      if (!parts) continue;
+      const xy = parts[1];
+      const filePath = parts[8];
+      if (count >= maxEntries) { out.truncated = true; continue; }
+      if (xy[0] && xy[0] !== '.') {
+        out.staged.push({ path: filePath, status: xy[0] });
+        count++;
+      }
+      if (xy[1] && xy[1] !== '.') {
+        out.unstaged.push({ path: filePath, status: xy[1] });
+        count++;
+      }
+    } else if (entry.startsWith('2 ')) {
+      const parts = splitFirstNSpaces(entry, 9);
+      const origPath = tokens[++i] || '';
+      if (!parts) continue;
+      const xy = parts[1];
+      const filePath = parts[9];
+      if (count >= maxEntries) { out.truncated = true; continue; }
+      if (xy[0] && xy[0] !== '.') {
+        out.staged.push({ path: filePath, origPath, status: xy[0] });
+        count++;
+      }
+      if (xy[1] && xy[1] !== '.') {
+        out.unstaged.push({ path: filePath, origPath, status: xy[1] });
+        count++;
+      }
+    } else if (entry.startsWith('u ')) {
+      const parts = splitFirstNSpaces(entry, 10);
+      if (!parts) continue;
+      const filePath = parts[10];
+      if (count >= maxEntries) { out.truncated = true; continue; }
+      out.unstaged.push({ path: filePath, status: 'U' });
+      count++;
+    } else if (entry.startsWith('? ')) {
+      const filePath = entry.slice(2);
+      if (count >= maxEntries) { out.truncated = true; continue; }
+      out.untracked.push({ path: filePath, status: '?' });
+      count++;
+    }
+  }
+
+  return out;
+}
+
+function parseGitDiffTree(nameStatusOut, numstatOut, maxFiles = GIT_COMMIT_MAX_FILES) {
+  const statsMap = new Map();
+  if (numstatOut) {
+    const tokens = numstatOut.split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const tab1 = tok.indexOf('\t');
+      const tab2 = tab1 !== -1 ? tok.indexOf('\t', tab1 + 1) : -1;
+      if (tab1 === -1 || tab2 === -1) continue;
+      const addStr = tok.slice(0, tab1);
+      const delStr = tok.slice(tab1 + 1, tab2);
+      let filePath = tok.slice(tab2 + 1);
+      if (filePath === '') {
+        // -z rename/copy 형식: "<add>\t<del>\t\0<origPath>\0<newPath>\0"
+        i++; // origPath
+        filePath = tokens[++i] || '';
+      }
+      const binary = addStr === '-' && delStr === '-';
+      statsMap.set(filePath, {
+        additions: binary ? 0 : (parseInt(addStr, 10) || 0),
+        deletions: binary ? 0 : (parseInt(delStr, 10) || 0),
+        binary
+      });
+    }
+  }
+
+  const files = [];
+  let truncated = false;
+  if (nameStatusOut) {
+    const tokens = nameStatusOut.split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const statusRaw = tokens[i];
+      if (!statusRaw) continue;
+      const code = statusRaw[0];
+      let filePath = '';
+      let origPath = null;
+      if (code === 'R' || code === 'C') {
+        origPath = tokens[++i] || '';
+        filePath = tokens[++i] || '';
+      } else {
+        filePath = tokens[++i] || '';
+      }
+      if (!filePath) continue;
+      if (files.length >= maxFiles) {
+        truncated = true;
+        continue;
+      }
+      const st = statsMap.get(filePath) || { additions: 0, deletions: 0, binary: false };
+      files.push({
+        path: filePath,
+        ...(origPath ? { origPath } : {}),
+        status: code,
+        additions: st.additions,
+        deletions: st.deletions,
+        binary: st.binary
+      });
+    }
+  }
+  return { files, truncated };
+}
+
+function truncateDiffOutput(rawBufOrStr, maxBytes = GIT_DIFF_MAX_BYTES, maxLines = GIT_DIFF_MAX_LINES) {
+  const buf = Buffer.isBuffer(rawBufOrStr) ? rawBufOrStr : Buffer.from(String(rawBufOrStr || ''), 'utf8');
+  if (buf.includes(0)) {
+    return { diff: '', binary: true, truncated: false };
+  }
+  let truncated = false;
+  let text;
+  if (buf.length > maxBytes) {
+    text = buf.subarray(0, maxBytes).toString('utf8');
+    truncated = true;
+  } else {
+    text = buf.toString('utf8');
+  }
+  if (/^Binary files .* differ$/m.test(text) && !/^@@ /m.test(text)) {
+    return { diff: '', binary: true, truncated: false };
+  }
+  const lines = text.split('\n');
+  if (lines.length > maxLines) {
+    text = lines.slice(0, maxLines).join('\n');
+    truncated = true;
+  }
+  return { diff: text, binary: false, truncated };
+}
+
+function gitCheck(dir, runtime = 'wsl', opts = {}) {
+  const rev = runGit(dir, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], runtime, opts);
+  if (!rev.ok) {
+    const info = classifyGitError(rev.stderr, rev.stdout, rev.errCode);
+    if (info.errorCode === 'safe-directory') {
+      return {
+        status: 'success',
+        isGit: true,
+        errorCode: 'safe-directory',
+        error: info.error,
+        safeDirectoryHint: info.safeDirectoryHint
+      };
+    }
+    return { status: 'success', isGit: false, errorCode: info.errorCode };
+  }
+  const lines = rev.stdout.trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (lines[0] !== 'true') {
+    return { status: 'success', isGit: false };
+  }
+  const root = lines[1] || dir;
+
+  let branch = '';
+  let detached = false;
+  const sym = runGit(dir, ['symbolic-ref', '--short', 'HEAD'], runtime, opts);
+  if (sym.ok && sym.stdout.trim()) {
+    branch = sym.stdout.trim();
+  } else {
+    const shortHead = runGit(dir, ['rev-parse', '--short', 'HEAD'], runtime, opts);
+    if (shortHead.ok && shortHead.stdout.trim()) {
+      branch = shortHead.stdout.trim();
+      detached = true;
+    }
+  }
+  return { status: 'success', isGit: true, root, branch, detached };
+}
+
+function gitStatus(dir, runtime = 'wsl', opts = {}) {
+  const res = runGit(dir, ['status', '--porcelain=v2', '--branch', '-z', '-uall'], runtime, opts);
+  if (!res.ok) {
+    const info = classifyGitError(res.stderr, res.stdout, res.errCode);
+    return { status: 'error', ...info };
+  }
+  const parsed = parseGitStatusPorcelainV2(res.stdout);
+  return { status: 'success', ...parsed };
+}
+
+function gitLog(dir, runtime = 'wsl', opts = {}) {
+  const limit = Math.max(1, Math.min(100, parseInt(opts.limit, 10) || 50));
+  const skip = Math.max(0, Math.min(100000, parseInt(opts.skip, 10) || 0));
+  const all = opts.all === true;
+  const query = typeof opts.query === 'string' ? opts.query.trim().slice(0, 200) : '';
+  const branchFilter = typeof opts.branch === 'string' && isSafeGitRef(opts.branch.trim()) ? opts.branch.trim() : '';
+
+  const format = '--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s';
+  const args = ['log', '--topo-order', '--decorate=full', `--max-count=${limit + 1}`, `--skip=${skip}`, format];
+  if (all) {
+    args.push('--all');
+  } else if (branchFilter) {
+    args.push(branchFilter);
+  }
+  if (query) {
+    args.push('--regexp-ignore-case', '--fixed-strings', `--grep=${query}`);
+  }
+  args.push('--');
+
+  const res = runGit(dir, args, runtime, opts);
+  let commits = [];
+  let isEmpty = false;
+
+  if (!res.ok) {
+    const info = classifyGitError(res.stderr, res.stdout, res.errCode);
+    if (info.errorCode === 'empty-repo') {
+      isEmpty = true;
+    } else {
+      return { status: 'error', ...info };
+    }
+  } else {
+    commits = parseGitLogOutput(res.stdout);
+  }
+
+  // 검색어가 커밋 해시 형태이고 메시지 검색 결과가 없으면 해시 직접 조회를 한 번 시도한다.
+  if (!isEmpty && query && skip === 0 && commits.length === 0 && isValidGitHash(query)) {
+    const hashRes = runGit(dir, ['log', '-n', '1', '--decorate=full', format, query, '--'], runtime, opts);
+    if (hashRes.ok) {
+      commits = parseGitLogOutput(hashRes.stdout);
+    }
+  }
+
+  const hasMore = commits.length > limit;
+  if (hasMore) commits = commits.slice(0, limit);
+
+  let branches = undefined;
+  if (opts.includeBranches) {
+    const brRes = runGit(dir, ['for-each-ref', '--sort=-committerdate', '--format=%(refname:short)%09%(HEAD)', 'refs/heads'], runtime, opts);
+    if (brRes.ok) {
+      branches = brRes.stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+        const [name, head] = line.split('\t');
+        return { name, current: head === '*' };
+      }).filter((b) => b.name).slice(0, 100);
+    } else {
+      branches = [];
+    }
+  }
+
+  return { status: 'success', commits, hasMore, isEmpty, ...(branches !== undefined ? { branches } : {}) };
+}
+
+function gitCommitDetail(dir, runtime = 'wsl', hash, opts = {}) {
+  if (!isValidGitHash(hash)) {
+    return { status: 'error', errorCode: 'invalid-hash', error: '유효하지 않은 커밋 해시입니다' };
+  }
+  const metaRes = runGit(dir, [
+    'show', '--no-patch', '--decorate=full',
+    '--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b',
+    hash, '--'
+  ], runtime, opts);
+  if (!metaRes.ok) {
+    const info = classifyGitError(metaRes.stderr, metaRes.stdout, metaRes.errCode);
+    return { status: 'error', ...info };
+  }
+  const fields = metaRes.stdout.replace(/\r?\n$/, '').split('\x1f');
+  if (fields.length < 9) {
+    return { status: 'error', errorCode: 'parse-error', error: '커밋 정보를 해석할 수 없습니다' };
+  }
+  const [fullHash, shortHash, parentStr, author, email, tsStr, decorStr, subject, ...bodyParts] = fields;
+  const commit = {
+    hash: fullHash.trim(),
+    shortHash: shortHash.trim(),
+    parents: parentStr.trim() ? parentStr.trim().split(/\s+/).filter(Boolean) : [],
+    author: author || '',
+    email: email || '',
+    timestamp: parseInt(tsStr, 10) || 0,
+    refs: parseGitRefs(decorStr),
+    subject: (subject || '').replace(/\r?\n/g, ' '),
+    body: bodyParts.join('\x1f').trim()
+  };
+
+  const nsRes = runGit(dir, ['diff-tree', '--no-commit-id', '--root', '-r', '-m', '--first-parent', '--name-status', '-z', hash], runtime, opts);
+  const numRes = runGit(dir, ['diff-tree', '--no-commit-id', '--root', '-r', '-m', '--first-parent', '--numstat', '-z', hash], runtime, opts);
+  const { files, truncated } = parseGitDiffTree(nsRes.ok ? nsRes.stdout : '', numRes.ok ? numRes.stdout : '');
+
+  return { status: 'success', commit, files, filesTruncated: truncated };
+}
+
+function gitDiff(dir, runtime = 'wsl', opts = {}) {
+  const mode = opts.mode;
+  const filePath = opts.filePath;
+  const origPath = opts.origPath;
+  if (!isSafeGitPath(filePath)) {
+    return { status: 'error', errorCode: 'invalid-path', error: '유효하지 않은 파일 경로입니다' };
+  }
+
+  let args;
+  let allowExitOne = false;
+
+  if (mode === 'commit') {
+    if (!isValidGitHash(opts.hash)) {
+      return { status: 'error', errorCode: 'invalid-hash', error: '유효하지 않은 커밋 해시입니다' };
+    }
+    args = ['show', '--format=', '--first-parent', '-m', '--no-color', '--unified=3', opts.hash, '--', filePath];
+    if (origPath && isSafeGitPath(origPath) && origPath !== filePath) args.push(origPath);
+  } else if (mode === 'staged') {
+    args = ['diff', '--cached', '--no-color', '--unified=3', '--', filePath];
+  } else if (mode === 'unstaged') {
+    args = ['diff', '--no-color', '--unified=3', '--', filePath];
+  } else if (mode === 'untracked') {
+    const useWinNull = (opts.platform || process.platform) === 'win32' && runtime === 'windows';
+    args = ['diff', '--no-index', '--no-color', '--unified=3', '--', useWinNull ? 'NUL' : '/dev/null', filePath];
+    allowExitOne = true;
+  } else {
+    return { status: 'error', errorCode: 'invalid-mode', error: '지원하지 않는 diff 모드입니다' };
+  }
+
+  const res = runGit(dir, args, runtime, opts);
+  if (!res.ok && !(allowExitOne && res.status === 1)) {
+    const info = classifyGitError(res.stderr, res.stdout, res.errCode);
+    return { status: 'error', ...info };
+  }
+
+  const truncated = truncateDiffOutput(res.stdoutBuf && res.stdoutBuf.length ? res.stdoutBuf : res.stdout);
+  return { status: 'success', ...truncated };
 }
 
 // ============================================
@@ -1216,6 +1797,43 @@ async function handleMessage(message) {
       }
     }
 
+    case 'git-check': {
+      const runtime = message.runtime === 'windows' ? 'windows' : 'wsl';
+      return gitCheck(message.directory, runtime);
+    }
+
+    case 'git-status': {
+      const runtime = message.runtime === 'windows' ? 'windows' : 'wsl';
+      return gitStatus(message.directory, runtime);
+    }
+
+    case 'git-log': {
+      const runtime = message.runtime === 'windows' ? 'windows' : 'wsl';
+      return gitLog(message.directory, runtime, {
+        limit: message.limit,
+        skip: message.skip,
+        all: message.all === true,
+        query: message.query,
+        branch: message.branch,
+        includeBranches: message.includeBranches === true
+      });
+    }
+
+    case 'git-commit-detail': {
+      const runtime = message.runtime === 'windows' ? 'windows' : 'wsl';
+      return gitCommitDetail(message.directory, runtime, message.hash);
+    }
+
+    case 'git-diff': {
+      const runtime = message.runtime === 'windows' ? 'windows' : 'wsl';
+      return gitDiff(message.directory, runtime, {
+        mode: message.mode,
+        hash: message.hash,
+        filePath: message.filePath,
+        origPath: message.origPath
+      });
+    }
+
     default:
       fileLog('WARN', `handleMessage: Unknown action - ${action}`);
       return { status: 'error', error: 'Unknown action' };
@@ -1297,5 +1915,5 @@ if (require.main === module) {
   main();
 } else {
   // 검증용(require로 불러올 때는 main 루프를 돌리지 않는다)
-  module.exports = { normalizeProxy, buildProxyEnv, parseSsListener, isManagedListener, parseProxyEnviron, maskProxyValue, mapMntToWslPath, resolveWorkingDirectory, mergeWindowsPath, parseRegistryPathOutput, windowsKnownOpenCodeDirs, withWindowsPath, windowsSpawnCommand, interpretWslResult, findWslOpenCode, WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_RETRY_DELAY_MS, WSL_SERVICE_RETRY_DELAY_MS, wslStdout, buildWslPath, wslSpawnArgs, earlyExitMessage, withServerPassword, maskServerSecret, generateServerPassword, getServerInfo };
+  module.exports = { normalizeProxy, buildProxyEnv, parseSsListener, isManagedListener, parseProxyEnviron, maskProxyValue, mapMntToWslPath, resolveWorkingDirectory, mergeWindowsPath, parseRegistryPathOutput, windowsKnownOpenCodeDirs, withWindowsPath, windowsSpawnCommand, interpretWslResult, findWslOpenCode, WSL_COLD_TIMEOUT_MS, WSL_WARM_TIMEOUT_MS, WSL_RETRY_DELAY_MS, WSL_SERVICE_RETRY_DELAY_MS, wslStdout, buildWslPath, wslSpawnArgs, earlyExitMessage, withServerPassword, maskServerSecret, generateServerPassword, getServerInfo, isValidGitHash, isSafeGitRef, isSafeGitPath, buildGitSpawnSpec, classifyGitError, parseGitRefs, parseGitLogOutput, parseGitStatusPorcelainV2, parseGitDiffTree, truncateDiffOutput, gitCheck, gitStatus, gitLog, gitCommitDetail, gitDiff };
 }

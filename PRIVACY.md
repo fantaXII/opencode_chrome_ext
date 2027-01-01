@@ -36,7 +36,7 @@ You can turn off page information entirely by choosing "Do not send" for **Page 
 
 ### Native messaging host
 
-The optional Windows native host (installed separately) only starts/stops the local OpenCode server (with a random password it generates), opens folder/file pickers, and reads its own log file. It does not send any data to the internet. Its installer may download Node.js from the official site (nodejs.org) if Node.js is not already installed.
+The optional Windows native host (installed separately) only starts/stops the local OpenCode server (with a random password it generates), opens folder/file pickers, reads its own log file, and performs read-only local Git history/status/diff inspection for your chosen working folder. It does not send any data to the internet or access remote Git credentials. Its installer may download Node.js from the official site (nodejs.org) if Node.js is not already installed.
 
 ---
 
@@ -72,7 +72,7 @@ OpenCode는 응답을 생성하기 위해 메시지(위와 같이 첨부된 페�
 
 ### Native Messaging Host
 
-별도로 설치하는 Windows용 Native Host는 로컬 OpenCode 서버 시작(무작위 비밀번호 생성 포함)·종료, 폴더/파일 선택 창 열기, 자체 로그 파일 읽기만 수행하며 인터넷으로 데이터를 보내지 않습니다. 인스톨러는 Node.js가 설치되어 있지 않으면 공식 사이트(nodejs.org)에서 내려받을 수 있습니다.
+별도로 설치하는 Windows용 Native Host는 로컬 OpenCode 서버 시작(무작위 비밀번호 생성 포함)·종료, 폴더/파일 선택 창 열기, 자체 로그 파일 읽기, 그리고 선택한 작업 폴더의 읽기 전용 로컬 Git 이력·변경사항·Diff 조회만 수행하며 인터넷으로 데이터를 보내거나 원격 Git 로그인 정보에 접근하지 않습니다. 인스톨러는 Node.js가 설치되어 있지 않으면 공식 사이트(nodejs.org)에서 내려받을 수 있습니다.
 
 ---
 

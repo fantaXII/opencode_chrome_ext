@@ -1122,10 +1122,14 @@ I18N.ready.then(function() {
       const result = await sendMessageToBackground('get-working-directory');
       if (result.directory) {
         updateWorkingFolderDisplay(result.directory);
+        GitUI.checkWorkspace({ sessionId: currentSessionId, directory: result.directory });
       } else if (allowDefaultProbe) {
         const def = await sendMessageToBackground('get-default-directory');
         defaultWorkingDir = def.directory || '';
         updateWorkingFolderDisplay(defaultWorkingDir, true);
+        if (defaultWorkingDir) {
+          GitUI.checkWorkspace({ sessionId: currentSessionId, directory: defaultWorkingDir });
+        }
       }
     } catch (e) {}
   }
@@ -1136,21 +1140,25 @@ I18N.ready.then(function() {
   async function refreshWorkingDirectory() {
     const sid = currentSessionId;
     if (!sid) return;
+    let resolvedDir = '';
     try {
       const res = await sendMessageToBackground('get-working-directory', { sessionId: sid });
       if (sid !== currentSessionId) return; // 그 사이 세션이 바뀜
       if (res.defaultDirectory) defaultWorkingDir = res.defaultDirectory;
       if (res.isDefault || !res.directory) {
         currentWorkingDir = '';
-        updateWorkingFolderDisplay(res.directory || defaultWorkingDir, true);
+        resolvedDir = res.directory || defaultWorkingDir;
+        updateWorkingFolderDisplay(resolvedDir, true);
       } else {
+        resolvedDir = res.directory;
         updateWorkingFolderDisplay(res.directory);
       }
     } catch (e) {}
-    // MCP·명령(skill 포함)·에이전트 목록도 폴더마다 다르다.
+    // MCP·명령(skill 포함)·에이전트 목록과 Git 저장소 여부도 폴더마다 다르다.
     loadMcpStatus();
     loadCommandCatalog();
     loadAgents();
+    GitUI.checkWorkspace({ sessionId: sid, directory: resolvedDir });
   }
 
   function updateWorkingFolderDisplay(dir, isDefault = false) {
@@ -1656,6 +1664,7 @@ I18N.ready.then(function() {
         && (tabId === currentTabId || (isDetachedView && tabId === selfViewTabId));
       if (!matchesTab) return;
       await chrome.storage.local.remove('pendingContextText');
+      if (GitUI.isActive()) GitUI.close();
       if (isDetachedView && messageInput.value.trim()) {
         messageInput.value = `${messageInput.value}\n${pendingContextText.text}`;
       } else {
@@ -4081,9 +4090,14 @@ mindmap
     const isConnecting = isServerTransitioning(status);
     mcpBtn.disabled = isConnecting;
     settingsBtn.disabled = isConnecting;
+    const gitToggleBtn = document.getElementById('git-toggle-btn');
+    if (gitToggleBtn) gitToggleBtn.disabled = isConnecting;
     messageInput.disabled = isConnecting;
     if (isConnecting) hideCommandDropdown();
-    if (status !== 'connected') closeModelDropdown();
+    if (status !== 'connected') {
+      closeModelDropdown();
+      if (status === 'disconnected') GitUI.resetForDisconnected();
+    }
     if (isConnecting) {
       mcpDropdown.classList.add('hidden');
       settingsDropdown.classList.add('hidden');
@@ -4578,6 +4592,7 @@ mindmap
     renderSettingsDropdown();
     refreshAllQuickActionRows();
     renderHud();
+    GitUI.refreshLanguage();
   }
 
   // 서버 프로세스가 실제로 가진 프록시(WSL만 조회 가능). host가 powershell/wsl.exe를 여러 번 띄워 느리므로
@@ -6780,6 +6795,9 @@ mindmap
                && ['permission', 'question', 'interaction-resolved'].includes(message.part?.kind)) {
       handleInteractionPart(message.part);
       noteProgress(message.part.kind === 'interaction-resolved' ? 'waiting' : 'asking');
+      if (message.part.kind === 'permission' || message.part.kind === 'question') {
+        GitUI.notifyChatActivity('attention');
+      }
     } else if (message.action === 'message-part' && message.sessionId === currentSessionId
                && ['retry', 'retry-cleared'].includes(message.part?.kind)) {
       if (message.part.kind === 'retry' && isLoading) showRetryStatus(message.part);
@@ -6902,6 +6920,7 @@ mindmap
       if (!message.error) showPageReadOffer(); // 대기 메시지를 이어 보냈으면(isLoading) 그 응답이 끝난 뒤
       else pageReadOffer = null;
       refreshHud({ forceLimits: true });
+      GitUI.notifyChatActivity('complete');
     } else if (message.action === 'quick-actions-updated') {
       refreshAllQuickActionRows();
     }
@@ -6991,6 +7010,47 @@ mindmap
     getTheme: getMermaidTheme,
     openUrl: (url) => chrome.tabs.create({ url }),
     refresh: refreshJiraCard,
+  });
+  GitUI.init({
+    sendMessage: sendMessageToBackground,
+    getSessionId: () => currentSessionId,
+    getWorkingDir: () => currentWorkingDir || defaultWorkingDir,
+    getLang: () => I18N.getLang(),
+    openChatWithDraft: (draft) => {
+      if (!draft) return;
+      const existing = messageInput.value;
+      messageInput.value = existing && existing.trim() ? `${existing.trimEnd()}\n${draft}` : draft;
+      messageInput.style.height = 'auto';
+      messageInput.style.height = Math.min(messageInput.scrollHeight, 120) + 'px';
+      updateSendButtonState();
+      messageInput.focus();
+      messageInput.setSelectionRange(messageInput.value.length, messageInput.value.length);
+    },
+    toast: showToast,
+    beforeToggle: () => {
+      mcpDropdown.classList.add('hidden');
+      settingsDropdown.classList.add('hidden');
+      closeViewModeDropdown();
+      closeModelDropdown();
+      closeHudPopover();
+      hideCommandDropdown();
+    },
+    saveScrollTop: () => messagesContainer.scrollTop,
+    restoreScrollTop: (savedTop) => {
+      requestAnimationFrame(() => {
+        if (followBottom) scrollToBottom({ force: true });
+        else messagesContainer.scrollTop = savedTop;
+      });
+    },
+    isConnected: () => connectionStatus === 'connected',
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !GitUI.isActive()) return;
+    if (!mermaidModal.classList.contains('hidden')) return;
+    if (!document.getElementById('confirm-dialog').classList.contains('hidden')) return;
+    if (!document.getElementById('debug-dialog').classList.contains('hidden')) return;
+    if (!mcpDropdown.classList.contains('hidden') || !settingsDropdown.classList.contains('hidden') || !viewModeDropdown.classList.contains('hidden')) return;
+    if (GitUI.handleEscape()) e.preventDefault();
   });
   updateAgentBar();
   init();

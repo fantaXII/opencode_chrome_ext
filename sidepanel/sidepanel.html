@@ -28,6 +28,13 @@
           <button id="view-mode-btn" class="mcp-btn icon-only" title="크게 보기" aria-label="크게 보기" aria-haspopup="true" aria-expanded="false" data-i18n-title data-i18n-aria-label disabled><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
           <div id="view-mode-dropdown" class="mcp-dropdown view-mode-dropdown hidden" role="menu"></div>
         </div>
+        <div class="mcp-wrapper hidden" id="git-toggle-wrapper">
+          <button id="git-toggle-btn" class="mcp-btn git-toggle-btn" title="Git 히스토리 보기" aria-label="Git 히스토리 보기" aria-pressed="false" data-i18n-title data-i18n-aria-label>
+            <span class="git-toggle-icon" id="git-toggle-icon" aria-hidden="true"></span>
+            <span class="git-toggle-label" id="git-toggle-label">Git</span>
+            <span class="git-chat-dot hidden" id="git-chat-dot" aria-hidden="true"></span>
+          </button>
+        </div>
         <div class="mcp-wrapper">
           <button id="mcp-btn" class="mcp-btn" title="MCP 서버 관리" data-i18n-title>
             <span id="mcp-count-text">MCP</span>
@@ -126,6 +133,35 @@
         <button id="send-btn" class="send-btn" aria-label="보내기" data-i18n-aria-label disabled><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
       </div>
     </div>
+
+    <section id="git-view" class="git-view hidden" aria-label="Git 히스토리" data-i18n-aria-label>
+      <div class="git-toolbar">
+        <div class="git-toolbar-row">
+          <select id="git-branch-select" class="git-branch-select" aria-label="브랜치 선택" data-i18n-aria-label></select>
+          <button type="button" id="git-all-btn" class="git-tool-btn" title="모든 브랜치 보기" aria-pressed="false" data-i18n data-i18n-title>전체</button>
+          <button type="button" id="git-refresh-btn" class="git-tool-btn icon-only" title="새로고침" aria-label="새로고침" data-i18n-title data-i18n-aria-label>↻</button>
+        </div>
+        <div class="git-toolbar-row git-search-row">
+          <input type="search" id="git-search-input" class="git-search-input" placeholder="커밋 메시지 또는 해시 검색..." data-i18n-placeholder>
+          <span id="git-repo-path" class="git-repo-path"></span>
+        </div>
+      </div>
+      <div id="git-body" class="git-body">
+        <div id="git-list-pane" class="git-list-pane">
+          <div id="git-error-box" class="git-error-box hidden"></div>
+          <div id="git-changes-section" class="git-changes-section hidden"></div>
+          <div id="git-commits-section" class="git-commits-section">
+            <div class="git-section-header">
+              <span class="git-section-title" data-i18n>커밋 히스토리</span>
+              <span id="git-commits-count" class="git-section-count"></span>
+            </div>
+            <div id="git-commits-list" class="git-commits-list" role="list"></div>
+            <button type="button" id="git-load-more-btn" class="git-load-more-btn hidden" data-i18n>더 보기</button>
+          </div>
+        </div>
+        <div id="git-detail-pane" class="git-detail-pane hidden"></div>
+      </div>
+    </section>
   </div>
 
   <div id="connecting-indicator" class="connecting-indicator hidden">
@@ -221,6 +257,7 @@
   <script src="viz-parse.js"></script>
   <script src="viz-ui.js"></script>
   <script src="jira-ui.js"></script>
+  <script src="git-ui.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

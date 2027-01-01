@@ -1674,6 +1674,52 @@ async function resolveDirectoryViaHost(rawPath) {
 }
 
 /**
+ * Git 조회용 작업 디렉터리와 실행 환경(wsl | windows)을 결정한다.
+ * 세션별 작업 폴더가 우선이며 없으면 기본 작업 폴더를 사용한다.
+ */
+async function resolveGitContext(message = {}) {
+  let directory = typeof message.directory === 'string' && message.directory.trim() ? message.directory.trim() : '';
+  if (!directory && message.sessionId) {
+    directory = await getSessionDirectory(message.sessionId);
+  }
+  if (!directory) {
+    directory = await getDefaultDirectory();
+  }
+  const { serverIsPosix } = await detectServerIsPosix();
+  const runtime = serverIsPosix === false ? 'windows' : 'wsl';
+  return { directory, runtime };
+}
+
+/**
+ * Native Host의 읽기 전용 Git 액션을 호출한다.
+ * 구버전 host(Unknown action)나 미설치 환경에서는 예외 대신 구조화된 오류 코드를 돌려준다.
+ */
+async function callNativeGit(action, message = {}, payload = {}) {
+  const { directory, runtime } = await resolveGitContext(message);
+  if (!directory) {
+    return { status: 'success', isGit: false, errorCode: 'no-directory', error: '작업 폴더가 지정되지 않았습니다', directory: '', runtime };
+  }
+  try {
+    const res = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+      action,
+      directory,
+      runtime,
+      ...payload
+    });
+    if (!res) {
+      return { status: 'error', errorCode: 'host-unavailable', error: 'Native Host 응답이 없습니다', directory, runtime };
+    }
+    if (res.error === 'Unknown action') {
+      return { status: 'error', errorCode: 'host-outdated', error: 'Native Host 업데이트가 필요합니다', directory, runtime };
+    }
+    return { ...res, directory, runtime };
+  } catch (e) {
+    debugLog('WARN', `${action}: native host 호출 실패 - ${e.message}`);
+    return { status: 'error', errorCode: 'host-unavailable', error: e.message, directory, runtime };
+  }
+}
+
+/**
  * 사용자가 지정한 working directory를 "실제 실행 중인 opencode 서버"가 이해하는
  * 경로 포맷으로 정규화한다.
  *
@@ -4564,6 +4610,63 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             debugLog('ERROR', `browse-for-file: ${e.message}`);
             sendResponse({ files: [], error: e.message });
           }
+          break;
+        }
+
+        case 'git-check': {
+          const res = await callNativeGit('git-check', message);
+          if (res.status !== 'success') {
+            sendResponse({ isGit: false, unsupported: res.errorCode === 'host-outdated' || res.errorCode === 'host-unavailable', errorCode: res.errorCode, directory: res.directory || '' });
+          } else {
+            sendResponse({
+              isGit: !!res.isGit,
+              root: res.root || '',
+              branch: res.branch || '',
+              detached: !!res.detached,
+              directory: res.directory || '',
+              errorCode: res.errorCode || null,
+              error: res.error || null,
+              safeDirectoryHint: res.safeDirectoryHint || null
+            });
+          }
+          break;
+        }
+
+        case 'git-status': {
+          const res = await callNativeGit('git-status', message);
+          sendResponse(res);
+          break;
+        }
+
+        case 'git-log': {
+          const res = await callNativeGit('git-log', message, {
+            limit: message.limit,
+            skip: message.skip,
+            all: message.all === true,
+            query: message.query || '',
+            branch: message.branch || '',
+            includeBranches: message.includeBranches === true
+          });
+          sendResponse(res);
+          break;
+        }
+
+        case 'git-commit-detail': {
+          const res = await callNativeGit('git-commit-detail', message, {
+            hash: message.hash
+          });
+          sendResponse(res);
+          break;
+        }
+
+        case 'git-diff': {
+          const res = await callNativeGit('git-diff', message, {
+            mode: message.mode,
+            hash: message.hash,
+            filePath: message.filePath,
+            origPath: message.origPath
+          });
+          sendResponse(res);
           break;
         }
 
