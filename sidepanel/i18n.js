@@ -568,7 +568,7 @@
     '더 보기': 'Load more',
     '불러오는 중...': 'Loading...',
     '변경사항': 'Changes',
-    '💬 리뷰 요청': '💬 Review',
+    '💬 AI 리뷰 요청': '💬 AI Review',
     '변경사항 리뷰를 채팅 입력창에 채웁니다': 'Fill chat input with a review prompt for current changes',
     '스테이지됨': 'Staged',
     '수정됨': 'Modified',

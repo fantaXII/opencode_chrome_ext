@@ -338,7 +338,7 @@
       renderChangesSection();
     });
 
-    const reviewBtn = el('button', 'git-ask-btn', t('💬 리뷰 요청'));
+    const reviewBtn = el('button', 'git-ask-btn', t('💬 AI 리뷰 요청'));
     reviewBtn.type = 'button';
     reviewBtn.title = t('변경사항 리뷰를 채팅 입력창에 채웁니다');
     reviewBtn.addEventListener('click', (e) => {
@@ -822,7 +822,7 @@
     backBtn.type = 'button';
     backBtn.addEventListener('click', () => clearDetail());
 
-    const reviewBtn = el('button', 'git-ask-btn', t('💬 리뷰 요청'));
+    const reviewBtn = el('button', 'git-ask-btn', t('💬 AI 리뷰 요청'));
     reviewBtn.type = 'button';
     reviewBtn.addEventListener('click', () => {
       const lang = deps.getLang();

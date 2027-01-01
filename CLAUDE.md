@@ -67,7 +67,7 @@ sidepanel.js  ──chrome.runtime.sendMessage──▶  background.js (Service 
 - **Git 히스토리 뷰 (`Chat` ↔ `Git` 전환)**:
   - 작업 폴더가 Git 저장소일 때만 헤더 MCP 버튼 앞에 `Git` 버튼을 표시한다(`refreshWorkingDirectory`·`loadWorkingDirectory`에서 `git-check` 호출). Git 화면으로 전환하면 `.app-container.git-mode-active`로 채팅 영역(`#page-bar`, `.messages-wrap`, `#input-area`)을 DOM에 유지한 채 숨기고 `#git-view`를 보여주며, 버튼은 `Chat`으로 바뀐다. `Chat`으로 돌아오면 기존 대화·스크롤 위치·작성 중 입력·진행 중 스트림이 그대로 유지된다(Git 화면 도중 응답 완료·권한/질문 요청이 오면 `Chat` 버튼에 알림 점 표시).
   - UI는 `sidepanel/git-ui.js`(`window.GitUI`), 순수 그래프 레일/Unified Diff 파서/초안 생성은 `lib/git-graph.mjs`가 맡는다. 좁은 사이드패널에서는 목록↔상세 1단 전환, 넓은 분리 보기(`>=720px`)에서는 좌우 2단 분할.
-  - 미커밋 변경사항(Staged/Modified/Untracked) + 커밋 그래프(SVG)·목록(50건 페이지네이션, 브랜치 선택/`전체` 토글, 메시지·해시 검색) + 커밋 상세(변경 파일, 인라인 Diff, 150KB/2,000줄·바이너리 제한) + `💬 질문하기` / `💬 리뷰 요청`(자동 전송 없이 채팅 입력창 초안 채우기).
+  - 미커밋 변경사항(Staged/Modified/Untracked) + 커밋 그래프(SVG)·목록(50건 페이지네이션, 브랜치 선택/`전체` 토글, 메시지·해시 검색) + 커밋 상세(변경 파일, 인라인 Diff, 150KB/2,000줄·바이너리 제한) + `💬 질문하기` / `💬 AI 리뷰 요청`(자동 전송 없이 채팅 입력창 초안 채우기).
   - 모든 Git 문자열(메시지·작성자·파일명·diff)은 신뢰할 수 없는 입력이므로 DOM에 `textContent`로만 렌더링한다. 테스트: `test/git-graph.test.mjs`, `test/git-host.test.mjs`.
 
 ### native-host/host.js
