@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.33.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.32.1...v2.33.0) (2027-01-01)
+
+
+### Features
+
+* Side Panel 분리 보기(새 탭·별도 팝업 창) 및 Re-dock 기능 추가 ([55772f0](https://github.com/fantaXII/opencode_chrome_ext/commit/55772f0ce5abd6aaf2171284b25fdfec88e7683c))
+
 ## [2.32.1](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.32.0...v2.32.1) (2027-01-01)
 
 
