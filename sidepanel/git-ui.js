@@ -54,6 +54,7 @@
     selectedBranch: '',
     allBranches: false,
     searchQuery: '',
+    searchedQuery: null, // 마지막으로 끝난 검색(reset)의 검색어
     checkError: null, // { errorCode, error, safeDirectoryHint }
     statusData: null,
     changesCollapsed: false,
@@ -76,6 +77,7 @@
   let loadSeq = 0;
   let detailSeq = 0;
   let searchTimer = null;
+  let searchPending = false; // 입력 후 디바운스 대기 중
   let pendingRestore = null; // 분리·복귀·전환 시 Git 화면 상태를 이어받기 위한 대기 스냅샷(메타 폴백)
   let hydratedDirectory = null; // 직전 핸드오프 스냅샷으로 이미 복원한 저장소 경로(같은 폴더 checkWorkspace 재조회 생략)
   let guidePopoverOpen = false;
@@ -146,6 +148,9 @@
     const allBtn = document.getElementById('git-all-btn');
     const refreshBtn = document.getElementById('git-refresh-btn');
     const searchInput = document.getElementById('git-search-input');
+    const searchAiRow = document.getElementById('git-search-ai-row');
+    const searchCount = document.getElementById('git-search-count');
+    const searchAiBtn = document.getElementById('git-search-ai-btn');
     const repoPathEl = document.getElementById('git-repo-path');
     const errorBox = document.getElementById('git-error-box');
     const changesSection = document.getElementById('git-changes-section');
@@ -186,32 +191,55 @@
     });
     searchInput.addEventListener('input', () => {
       clearTimeout(searchTimer);
+      searchPending = true;
+      renderSearchAiRow();
       searchTimer = setTimeout(() => {
         const next = searchInput.value.trim();
-        if (next === state.searchQuery) return;
+        if (next === state.searchQuery) { searchPending = false; renderSearchAiRow(); return; }
         state.searchQuery = next;
         loadHistory({ reset: true });
       }, 280);
     });
-    searchInput.addEventListener('keydown', (e) => {
+    searchInput.addEventListener('keydown', async (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
+        if (e.isComposing) return;
+        const ctrl = e.ctrlKey || e.metaKey;
+        const decide = () => lib ? lib.decideSearchEnter({
+          input: searchInput.value,
+          searchedQuery: state.searchedQuery,
+          resultCount: state.commits.length,
+          pending: searchPending || state.loadingList,
+          ctrl,
+        }) : 'search';
+        await ready;
+        const first = decide();
+        if (first === 'none') return;
+        if (first === 'ai') { askAiForSearch(); return; }
+        // 'search' 또는 'wait-then-decide': 현재 입력으로 즉시 검색한다.
         clearTimeout(searchTimer);
-        state.searchQuery = searchInput.value.trim();
-        loadHistory({ reset: true });
+        const q = searchInput.value.trim();
+        state.searchQuery = q;
+        await loadHistory({ reset: true });
+        // 늦게 온 응답·입력 변경과 꼬이지 않게 현재 입력에 대한 결과일 때만 판단한다.
+        if (first === 'wait-then-decide' && searchInput.value.trim() === q && state.searchedQuery === q && state.commits.length === 0) {
+          askAiForSearch();
+        }
       } else if (e.key === 'Escape' && searchInput.value) {
         e.stopPropagation();
+        clearTimeout(searchTimer);
         searchInput.value = '';
         state.searchQuery = '';
         loadHistory({ reset: true });
       }
     });
+    searchAiBtn.addEventListener('click', () => askAiForSearch());
     loadMoreBtn.addEventListener('click', () => loadHistory({ reset: false }));
 
     return {
       appContainer, toggleWrapper, toggleBtn, toggleIcon, toggleLabel, chatDot,
       guidePopover, branchChip,
-      view, branchSelect, allBtn, refreshBtn, searchInput, repoPathEl,
+      view, branchSelect, allBtn, refreshBtn, searchInput, searchAiRow, searchCount, searchAiBtn, repoPathEl,
       errorBox, changesSection, commitsSection, commitsCount, commitsList,
       loadMoreBtn, detailPane
     };
@@ -578,6 +606,7 @@
   }
 
   function renderCommitsList() {
+    renderSearchAiRow();
     if (!dom) return;
     dom.commitsList.replaceChildren();
     dom.commitsCount.textContent = state.commits.length > 0
@@ -591,9 +620,22 @@
     }
 
     if (state.commits.length === 0) {
-      const emptyMsg = state.searchQuery
-        ? t('검색 결과가 없습니다.')
-        : (state.isEmpty ? t('아직 커밋이 없습니다.') : t('표시할 커밋이 없습니다.'));
+      if (state.searchQuery) {
+        const box = el('div', 'git-empty-state git-search-empty');
+        box.appendChild(el('div', 'git-search-empty-msg', t('글자가 일치하는 커밋이 없습니다')));
+        const card = el('button', 'git-search-ai-card');
+        card.type = 'button';
+        card.appendChild(el('span', 'git-search-ai-label', t('✨ AI에게 찾기')));
+        card.appendChild(el('kbd', 'git-search-ai-hint', 'Enter ↵'));
+        card.addEventListener('click', () => askAiForSearch());
+        box.appendChild(card);
+        const scope = state.allBranches ? t('전체') : (state.selectedBranch || state.branch || t('전체'));
+        box.appendChild(el('div', 'git-search-empty-note', t('범위: {scope} · 초안만 채움(자동 전송 안 함)', { scope })));
+        dom.commitsList.appendChild(box);
+        dom.loadMoreBtn.classList.add('hidden');
+        return;
+      }
+      const emptyMsg = state.isEmpty ? t('아직 커밋이 없습니다.') : t('표시할 커밋이 없습니다.');
       dom.commitsList.appendChild(el('div', 'git-empty-state', emptyMsg));
       dom.loadMoreBtn.classList.add('hidden');
       return;
@@ -978,10 +1020,39 @@
     renderChangesSection();
   }
 
+  function renderSearchAiRow() {
+    if (!dom?.searchAiRow) return;
+    const q = dom.searchInput.value.trim();
+    // 결과 0건이면 목록 가운데 카드가 버튼 역할을 하므로 고정 줄은 카운트만 보여 준다(버튼은 항상 유지).
+    dom.searchAiRow.classList.toggle('hidden', !q);
+    if (!q) return;
+    const settled = !searchPending && !state.loadingList && state.searchedQuery === q;
+    let text = t('검색 중...');
+    if (settled) {
+      const n = state.commits.length;
+      text = state.hasMore ? t('글자 일치 {n}건+', { n }) : t('글자 일치 {n}건', { n });
+    }
+    dom.searchCount.textContent = text;
+  }
+
+  async function askAiForSearch() {
+    const q = dom?.searchInput.value.trim();
+    if (!q) return;
+    await ready;
+    if (!lib) return;
+    const hashes = state.searchedQuery === q ? state.commits.map((c) => c.shortHash || c.hash) : [];
+    const scope = state.allBranches ? '' : (state.selectedBranch || state.branch || '');
+    const draft = lib.buildHistorySearchDraft({ query: q, scope, hashes, lang: deps.getLang() });
+    close();
+    deps.openChatWithDraft(draft);
+  }
+
   async function loadHistory({ reset = true } = {}) {
     await ready;
     const seq = ++loadSeq;
+    const requestedQuery = state.searchQuery;
     if (reset) {
+      searchPending = false;
       state.loadingList = true;
       state.commits = [];
       state.hasMore = false;
@@ -1024,6 +1095,7 @@
     }
     state.isEmpty = !!res.isEmpty;
     state.hasMore = !!res.hasMore;
+    if (reset) state.searchedQuery = requestedQuery;
     state.commits = reset ? (res.commits || []) : [...state.commits, ...(res.commits || [])];
     renderCommitsList();
   }

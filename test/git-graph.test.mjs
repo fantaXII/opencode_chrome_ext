@@ -5,7 +5,9 @@ import {
   parseUnifiedDiff,
   formatRelativeTime,
   buildCommitQuestionDraft,
-  buildChangesReviewDraft
+  buildChangesReviewDraft,
+  buildHistorySearchDraft,
+  decideSearchEnter
 } from '../lib/git-graph.mjs';
 
 test('computeCommitGraph: 빈 입력은 빈 rows와 maxLanes=1', () => {
@@ -114,4 +116,64 @@ test('buildCommitQuestionDraft / buildChangesReviewDraft: ko/en 초안 생성', 
   assert.ok(buildChangesReviewDraft(st, 'ko').includes('main'));
   assert.ok(buildChangesReviewDraft(st, 'en').includes('2 files'));
   assert.ok(buildChangesReviewDraft(st, 'en').includes('main'));
+});
+
+test('buildHistorySearchDraft: 결과 있음/없음, 20개 상한, ko/en, 브랜치/전체', () => {
+  const hashes = Array.from({ length: 25 }, (_, i) => `abcdef${i}`.padEnd(7, '0') + 'ffff');
+  const ko = buildHistorySearchDraft({ query: '로그인 버그', scope: 'main', hashes, lang: 'ko' });
+  assert.ok(ko.includes('"main" 브랜치'));
+  assert.ok(ko.includes('질문: 로그인 버그'));
+  assert.ok(ko.includes('글자 검색으로 찾은 것:'));
+  assert.equal(ko.split('글자 검색으로 찾은 것: ')[1].split(' — ')[0].split(', ').length, 20);
+  const none = buildHistorySearchDraft({ query: 'x', scope: '', hashes: [], lang: 'ko' });
+  assert.ok(none.includes('모든 브랜치'));
+  assert.ok(!none.includes('글자 검색으로 찾은 것'));
+  const en = buildHistorySearchDraft({ query: 'login bug', scope: 'dev', hashes: ['1234567abc'], lang: 'en' });
+  assert.ok(en.includes('branch "dev"'));
+  assert.ok(en.includes('Found by text search: 1234567 '));
+  assert.ok(en.includes('Question: login bug'));
+  assert.ok(buildHistorySearchDraft({ query: 'q', lang: 'en' }).includes('all branches'));
+  assert.ok(buildHistorySearchDraft({ query: 'a'.repeat(300) }).length < 400);
+});
+
+test('decideSearchEnter: Enter/Ctrl+Enter 판단', () => {
+  const base = { input: 'foo', searchedQuery: 'foo', resultCount: 0, pending: false };
+  assert.equal(decideSearchEnter(base), 'ai');
+  assert.equal(decideSearchEnter({ ...base, resultCount: 3 }), 'search');
+  assert.equal(decideSearchEnter({ ...base, resultCount: 3, ctrl: true }), 'ai');
+  assert.equal(decideSearchEnter({ ...base, pending: true }), 'wait-then-decide');
+  assert.equal(decideSearchEnter({ ...base, searchedQuery: 'fo' }), 'wait-then-decide');
+  assert.equal(decideSearchEnter({ ...base, composing: true }), 'none');
+  assert.equal(decideSearchEnter({ ...base, input: '  ' }), 'none');
+});
+
+test('decideSearchEnter: 경계 — 빈 입력·조합 중·Ctrl 조합, 검색 전 상태', () => {
+  const base = { input: 'foo', searchedQuery: 'foo', resultCount: 0, pending: false };
+  // 빈 입력/공백은 Ctrl이어도 아무 일도 하지 않는다
+  assert.equal(decideSearchEnter({ ...base, input: '', ctrl: true }), 'none');
+  assert.equal(decideSearchEnter({ ...base, input: '   ', ctrl: true }), 'none');
+  // 조합 중에는 Ctrl이어도 무시
+  assert.equal(decideSearchEnter({ ...base, composing: true, ctrl: true }), 'none');
+  // 아직 한 번도 검색하지 않은 상태(searchedQuery null)는 끝날 때까지 기다린다
+  assert.equal(decideSearchEnter({ ...base, searchedQuery: null }), 'wait-then-decide');
+  // 앞뒤 공백은 검색어와 같은 것으로 본다
+  assert.equal(decideSearchEnter({ ...base, input: '  foo  ', resultCount: 2 }), 'search');
+  // 진행 중이면 Ctrl 없이도 AI가 아니라 대기 후 판단
+  assert.equal(decideSearchEnter({ ...base, pending: true, resultCount: 0 }), 'wait-then-decide');
+});
+
+test('buildHistorySearchDraft: 해시 7자 자르기·빈 항목 제외·질문 200자 자르기', () => {
+  const draft = buildHistorySearchDraft({
+    query: 'b'.repeat(250),
+    hashes: ['abcdef1234567890', '', null, 'ab12cd3'],
+    lang: 'ko'
+  });
+  assert.ok(draft.includes('글자 검색으로 찾은 것: abcdef1, ab12cd3 '), draft);
+  assert.ok(!draft.includes('abcdef12'));
+  assert.ok(draft.includes(`질문: ${'b'.repeat(200)}`));
+  assert.ok(!draft.includes('b'.repeat(201)));
+  // 해시가 모두 비면 "찾은 것" 줄도 없다
+  const empty = buildHistorySearchDraft({ query: 'q', hashes: ['', null], lang: 'en' });
+  assert.ok(!empty.includes('Found by text search'));
+  assert.ok(empty.endsWith('Question: q'));
 });

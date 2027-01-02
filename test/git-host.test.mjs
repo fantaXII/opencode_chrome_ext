@@ -175,6 +175,22 @@ test('실제 Git 저장소 E2E: gitCheck / gitStatus / gitLog / gitCommitDetail 
   assert.equal(searchHash.commits.length, 1);
   assert.equal(searchHash.commits[0].shortHash, targetHash);
 
+  // 해시 중간 글자 부분 일치 (대소문자 무시) + 메시지 검색과 병합·중복 제거
+  const fullHash = searchHash.commits[0].hash;
+  const mid = fullHash.slice(10, 16);
+  const midRes = host.gitLog(repoDir, 'wsl', { query: mid.toUpperCase() });
+  assert.ok(midRes.commits.some((c) => c.hash === fullHash), '해시 중간 글자로 찾아야 한다');
+  assert.equal(new Set(midRes.commits.map((c) => c.hash)).size, midRes.commits.length);
+  // 기록 순서 유지
+  const allOrder = host.gitLog(repoDir, 'wsl', { limit: 20 }).commits.map((c) => c.hash);
+  const midIdx = midRes.commits.map((c) => allOrder.indexOf(c.hash));
+  assert.deepEqual(midIdx, [...midIdx].sort((a, b) => a - b));
+  // 비16진수 검색어(zzzz-not-hex)는 해시 경로를 타지 않고 0건이다
+  const noHexRes = host.gitLog(repoDir, 'wsl', { query: 'zzzz-not-hex' });
+  assert.equal(noHexRes.commits.length, 0);
+  const shortRes = host.gitLog(repoDir, 'wsl', { query: fullHash.slice(0, 3) });
+  assert.ok(!shortRes.commits.some((c) => c.hash === fullHash && !c.subject.includes(fullHash.slice(0, 3))), '3자 이하는 해시 검색을 하지 않는다');
+
   // 커밋 상세 (루트 커밋 포함)
   const fullLog = host.gitLog(repoDir, 'wsl', { limit: 20 });
   const initCommit = fullLog.commits[fullLog.commits.length - 1];
@@ -282,4 +298,85 @@ test('background.js git 핸들러: 구버전 host(Unknown action) 우아한 폴�
   assert.equal(seenRuntime, 'windows');
   assert.equal(oldCheck.isGit, false);
   assert.equal(oldCheck.unsupported, true);
+});
+
+test('해시 검색 경계: 3자/4자/40자/41자·비16진수, 메시지 검색 페이지네이션', (t) => {
+  const repoDir = makeTempDir('opencode-hashedge-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  gitExec(repoDir, ['init', '-b', 'main']);
+  const commitFile = (name, msg) => {
+    fs.writeFileSync(path.join(repoDir, name), `${msg}\n`);
+    gitExec(repoDir, ['add', name]);
+    gitExec(repoDir, ['commit', '-m', msg]);
+  };
+  commitFile('a.txt', 'cafe one');
+  commitFile('b.txt', 'cafe two');
+  commitFile('c.txt', 'plain message');
+
+  const all = host.gitLog(repoDir, 'wsl', { limit: 20 });
+  const target = all.commits.find((c) => c.subject === 'plain message');
+  assert.ok(target, '대상 커밋이 있어야 한다');
+  const hash = target.hash;
+
+  // 4자 16진수 부분 일치 → 해당 커밋이 잡힌다 (경계: 최소 길이)
+  const four = host.gitLog(repoDir, 'wsl', { query: hash.slice(12, 16) });
+  assert.ok(four.commits.some((c) => c.hash === hash), '4자 해시 부분 일치');
+
+  // 40자 전체 해시 → 정확히 그 커밋 1개
+  const full = host.gitLog(repoDir, 'wsl', { query: hash });
+  assert.equal(full.commits.length, 1);
+  assert.equal(full.commits[0].hash, hash);
+
+  // 41자는 유효한 해시가 아니므로 해시 경로를 타지 않고, 메시지에도 없으니 0건
+  const tooLong = host.gitLog(repoDir, 'wsl', { query: hash + 'a' });
+  assert.equal(tooLong.status, 'success');
+  assert.equal(tooLong.commits.length, 0);
+
+  // 3자 16진수는 해시 부분 일치 대상이 아니다(메시지 검색만).
+  // 대상 커밋 메시지에 그 3자가 없을 때만 검사한다.
+  const tri = hash.slice(5, 8);
+  if (!target.subject.toLowerCase().includes(tri)) {
+    const triRes = host.gitLog(repoDir, 'wsl', { query: tri });
+    assert.ok(!triRes.commits.some((c) => c.hash === hash), '3자는 해시 부분 일치를 하지 않는다');
+  }
+
+  // 비16진수 4자(zzzz)는 메시지·해시 어디에도 없으므로 0건
+  const nonHex = host.gitLog(repoDir, 'wsl', { query: 'zzzz' });
+  assert.equal(nonHex.commits.length, 0);
+
+  // 병합 경로의 페이지네이션: 'cafe'(4자 16진수)는 메시지 2건 → limit 1이면 hasMore
+  const p1 = host.gitLog(repoDir, 'wsl', { query: 'cafe', limit: 1, skip: 0 });
+  assert.equal(p1.commits.length, 1);
+  assert.equal(p1.hasMore, true);
+  const p2 = host.gitLog(repoDir, 'wsl', { query: 'cafe', limit: 1, skip: 1 });
+  assert.equal(p2.commits.length, 1);
+  assert.equal(p2.hasMore, false);
+  assert.notEqual(p1.commits[0].hash, p2.commits[0].hash);
+});
+
+test('해시 병합 검색: 스캔 한도 밖 메시지 일치도 포함하고 기록 순서를 유지한다', (t) => {
+  const dir = makeTempDir('opencode-git-scan-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  gitExec(dir, ['init', '-b', 'main']);
+  for (let i = 1; i <= 6; i++) {
+    fs.writeFileSync(path.join(dir, 'f.txt'), `v${i}\n`);
+    gitExec(dir, ['add', 'f.txt']);
+    gitExec(dir, ['commit', '-m', i % 2 === 0 ? `plain ${i}` : `fix: cafe ${i}`]);
+  }
+  const allOrder = host.gitLog(dir, 'wsl', { limit: 20 }).commits.map((c) => c.subject);
+  const expected = allOrder.filter((s) => s.includes('cafe'));
+  assert.equal(expected.length, 3);
+
+  // 스캔 한도(2)는 최신 2개만 덮는다. 나머지 메시지 일치도 빠지면 안 된다.
+  const res = host.gitLog(dir, 'wsl', { query: 'cafe', limit: 20, hashScanMax: 2 });
+  assert.deepEqual(res.commits.map((c) => c.subject), expected);
+  assert.equal(res.hasMore, false);
+
+  // 페이지네이션도 합친 목록 기준
+  const p1 = host.gitLog(dir, 'wsl', { query: 'cafe', limit: 2, hashScanMax: 2 });
+  assert.equal(p1.hasMore, true);
+  const p2 = host.gitLog(dir, 'wsl', { query: 'cafe', limit: 2, skip: 2, hashScanMax: 2 });
+  assert.deepEqual([...p1.commits, ...p2.commits].map((c) => c.subject), expected);
+  assert.equal(p2.hasMore, false);
 });

@@ -144,8 +144,12 @@
           <button type="button" id="git-refresh-btn" class="git-tool-btn icon-only" title="새로고침" aria-label="새로고침" data-i18n-title data-i18n-aria-label>↻</button>
         </div>
         <div class="git-toolbar-row git-search-row">
-          <input type="search" id="git-search-input" class="git-search-input" placeholder="커밋 메시지 또는 해시 검색..." data-i18n-placeholder>
+          <input type="search" id="git-search-input" class="git-search-input" placeholder="커밋 메시지·해시, 또는 찾고 싶은 내용..." data-i18n-placeholder>
           <span id="git-repo-path" class="git-repo-path"></span>
+        </div>
+        <div id="git-search-ai-row" class="git-search-ai-row hidden">
+          <span id="git-search-count" class="git-search-count"></span>
+          <button type="button" id="git-search-ai-btn" class="git-search-ai-btn" title="검색어를 AI에게 넘겨 의미로 커밋 찾기 (채팅 입력창에 초안만 채움)" data-i18n-title><span class="git-search-ai-label" data-i18n>✨ AI에게 찾기</span><kbd class="git-search-ai-hint">Ctrl+↵</kbd></button>
         </div>
       </div>
       <div id="git-body" class="git-body">

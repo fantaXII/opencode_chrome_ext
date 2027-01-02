@@ -1488,6 +1488,35 @@ function gitStatus(dir, runtime = 'wsl', opts = {}) {
   return { status: 'success', ...parsed };
 }
 
+const GIT_HASH_SCAN_MAX = 5000;
+
+// 해시 부분 일치 + 메시지 검색 병합. 반환: 커밋 배열(limit+1까지, hasMore 판정용) 또는 null(폴백).
+// - 해시 부분 일치는 rev-list 앞 hashScanMax개 범위에서만 찾는다.
+// - 메시지 일치는 전체 기록을 대상으로 한다(수정 전 동작 유지).
+// - 순서: rev-list 범위 안의 [해시 또는 메시지 일치] → 그 뒤 범위 밖의 메시지 일치(grep 순서).
+function gitLogHashMerged(dir, runtime, opts, { query, skip, limit, all, branchFilter, format }) {
+  const scope = all ? ['--all'] : [branchFilter || 'HEAD'];
+  const scanMax = Math.max(1, parseInt(opts.hashScanMax, 10) || GIT_HASH_SCAN_MAX);
+  const listRes = runGit(dir, ['rev-list', '--topo-order', `--max-count=${scanMax}`, ...scope, '--'], runtime, opts);
+  if (!listRes.ok) return null;
+  const order = listRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => isValidGitHash(l));
+  const grepRes = runGit(dir, ['log', '--topo-order', '--format=%H', '--regexp-ignore-case', '--fixed-strings', `--grep=${query}`, ...scope, '--'], runtime, opts);
+  if (!grepRes.ok) return null;
+  const grepList = grepRes.stdout.split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter((l) => isValidGitHash(l));
+  const byMessage = new Set(grepList);
+  const needle = query.toLowerCase();
+  const inScan = new Set(order.map((h) => h.toLowerCase()));
+  const picked = order.filter((h) => h.toLowerCase().includes(needle) || byMessage.has(h.toLowerCase()));
+  for (const h of grepList) {
+    if (!inScan.has(h)) picked.push(h);
+  }
+  const page = picked.slice(skip, skip + limit + 1);
+  if (page.length === 0) return [];
+  const infoRes = runGit(dir, ['log', '--no-walk=unsorted', '--decorate=full', format, ...page, '--'], runtime, opts);
+  if (!infoRes.ok) return null;
+  return parseGitLogOutput(infoRes.stdout);
+}
+
 function gitLog(dir, runtime = 'wsl', opts = {}) {
   const limit = Math.max(1, Math.min(100, parseInt(opts.limit, 10) || 50));
   const skip = Math.max(0, Math.min(100000, parseInt(opts.skip, 10) || 0));
@@ -1507,19 +1536,31 @@ function gitLog(dir, runtime = 'wsl', opts = {}) {
   }
   args.push('--');
 
-  const res = runGit(dir, args, runtime, opts);
   let commits = [];
   let isEmpty = false;
+  let merged = null;
 
-  if (!res.ok) {
-    const info = classifyGitError(res.stderr, res.stdout, res.errCode);
-    if (info.errorCode === 'empty-repo') {
-      isEmpty = true;
-    } else {
-      return { status: 'error', ...info };
-    }
+  // 검색어가 16진수 4~40자이면 메시지 검색과 해시 부분 일치(중간 글자 포함)를 합친다.
+  // 같은 범위의 rev-list(최대 GIT_HASH_SCAN_MAX)에서 위상 순서를 받아 페이지 단위로 자른다.
+  // 실패하면 merged=null로 두어 기존 경로(메시지 검색 + 앞자리 직접 조회)로 동작한다.
+  if (query && isValidGitHash(query)) {
+    merged = gitLogHashMerged(dir, runtime, opts, { query, skip, limit, all, branchFilter, format });
+  }
+
+  if (merged) {
+    commits = merged;
   } else {
-    commits = parseGitLogOutput(res.stdout);
+    const res = runGit(dir, args, runtime, opts);
+    if (!res.ok) {
+      const info = classifyGitError(res.stderr, res.stdout, res.errCode);
+      if (info.errorCode === 'empty-repo') {
+        isEmpty = true;
+      } else {
+        return { status: 'error', ...info };
+      }
+    } else {
+      commits = parseGitLogOutput(res.stdout);
+    }
   }
 
   // 검색어가 커밋 해시 형태이고 메시지 검색 결과가 없으면 해시 직접 조회를 한 번 시도한다.
