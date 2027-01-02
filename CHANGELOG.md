@@ -1,5 +1,12 @@
 # Changelog
 
+# [2.36.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.35.0...v2.36.0) (2027-01-02)
+
+
+### Features
+
+* Git 검색에 ✨ AI에게 찾기 추가 및 해시 부분 일치 검색 ([8efb557](https://github.com/fantaXII/opencode_chrome_ext/commit/8efb5574b869209da57824c964b595b177140ff4))
+
 # [2.35.0](https://github.com/fantaXII/opencode_chrome_ext/compare/v2.34.1...v2.35.0) (2027-01-01)
 
 
